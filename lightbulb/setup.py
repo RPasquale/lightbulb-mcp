@@ -183,21 +183,69 @@ def installed_targets(detected: List[DetectedTool]) -> List[DetectedTool]:
 # ── Config snippet builders ──────────────────────────────────────────
 
 
-def build_command_args() -> Tuple[str, List[str]]:
-    """Pick the best command/args for the user's environment.
+def _prefer_python_module_launcher() -> bool:
+    """Whether MCP hosts should start Python directly instead of the console script.
 
-    If the ``lightbulb-mcp`` console script is on PATH (i.e. they pip-installed
-    the package) we use that. Otherwise we fall back to ``python -m
-    lightbulb.mcp_server``, which works for both pip-installed and source-tree
-    setups.
+    Windows Smart App Control blocks the unsigned launchers pip generates, and
+    macOS desktop apps do not inherit the shell PATH that finds them.
     """
-    if shutil.which("lightbulb-mcp"):
-        return "lightbulb-mcp", []
+    return sys.platform in {"win32", "darwin"}
+
+
+def _python_safe_path_flags() -> List[str]:
+    """Flags that keep the working directory off ``sys.path`` for ``-m``.
+
+    Hosts start hooks and MCP servers inside whatever project is open, and a
+    plain ``-m`` would import a ``lightbulb`` folder from that project.
+    """
+    if sys.version_info >= (3, 11):
+        return ["-P"]
+    # 3.10 lacks -P. -I also ignores PYTHONPATH and the user site, so only use
+    # it when this package is installed in the interpreter's own prefix.
+    package_dir = Path(__file__).resolve().parent
+    return ["-I"] if package_dir.is_relative_to(Path(sys.prefix).resolve()) else []
+
+
+def _python_executable() -> str:
     if not sys.executable:
         raise RuntimeError(
-            "Cannot configure Lightbulb MCP because the active Python executable is unknown"
+            "Cannot configure Lightbulb because the active Python executable is unknown"
         )
-    return str(Path(sys.executable).resolve()), ["-m", "lightbulb.mcp_launcher"]
+    # Not resolve(): a venv's python is a symlink on macOS and Linux, and
+    # following it lands on the base interpreter, which lacks this package.
+    return os.path.abspath(sys.executable)
+
+
+def _python_module_command(module: str) -> Tuple[str, List[str]]:
+    return _python_executable(), [*_python_safe_path_flags(), "-m", module]
+
+
+def build_hook_launcher() -> Optional[List[str]]:
+    """Return the argv prefix hooks use for the CLI, or None for the console script."""
+    if not _prefer_python_module_launcher():
+        return None
+    command, args = _python_module_command("lightbulb")
+    return [command, *args]
+
+
+def build_command_args() -> Tuple[str, List[str]]:
+    """Pick the command/args that run THIS installation of the SDK.
+
+    The config must start the same package that wrote it: a bare ``lightbulb-mcp``
+    can resolve, in the editor's own PATH, to another (older) install that cannot
+    use this connection. So the console script is used only when it sits in this
+    interpreter's environment, and always by its full path; otherwise this
+    interpreter runs ``-m lightbulb.mcp_launcher``. Windows and macOS always use
+    the interpreter (Smart App Control, desktop PATH).
+    """
+    python = _python_executable()
+    if not _prefer_python_module_launcher():
+        found = shutil.which("lightbulb-mcp")
+        if found:
+            script = Path(found).resolve()
+            if script.parent in {Path(python).parent, Path(python).resolve().parent}:
+                return str(script), []
+    return _python_module_command("lightbulb.mcp_launcher")
 
 
 def build_env_block(
@@ -206,6 +254,7 @@ def build_env_block(
     jwt: Optional[str] = None,
     tenant_id: Optional[str] = None,
     mcp_profile: Optional[str] = DEFAULT_MCP_PROFILE,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     env: Dict[str, str] = {"LIGHTBULB_URL": base_url.rstrip("/")}
     if mcp_profile:
@@ -220,6 +269,9 @@ def build_env_block(
         env["LIGHTBULB_MCP_AUTH_ENV_ALLOWLIST"] = (
             "LIGHTBULB_JWT,LIGHTBULB_TENANT_ID"
         )
+    for key, value in (extra_env or {}).items():
+        # Non-secret settings only (CA file, assistant name); credentials never go in config files.
+        env[key] = value
     return env
 
 
@@ -230,6 +282,7 @@ def build_mcp_entry(
     tenant_id: Optional[str] = None,
     cwd: Optional[Path] = None,
     mcp_profile: Optional[str] = DEFAULT_MCP_PROFILE,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build the JSON-shaped MCP server entry used by Claude Code / Cursor."""
     command, args = build_command_args()
@@ -241,6 +294,7 @@ def build_mcp_entry(
         jwt=jwt,
         tenant_id=tenant_id,
         mcp_profile=mcp_profile,
+        extra_env=extra_env,
     )
     return entry
 
@@ -319,6 +373,50 @@ def _atomic_write_text(path: Path, content: str, *, mode: int = 0o600) -> None:
         raise
 
 
+_CONFIG_WRITE_ATTEMPTS = 5
+
+
+def _replace_if_unchanged(path: Path, content: str, expected: Optional[str], *, mode: int = 0o600) -> bool:
+    """Atomically replace ``path`` with ``content`` only if it still holds ``expected`` (``None``: still absent).
+
+    The comparison happens after the new file is fully written and immediately before the rename, so a tool that
+    rewrote the file meanwhile (a running Claude Code saving ``~/.claude.json``) is not overwritten; the caller
+    re-reads and merges again.
+    """
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to write through symlink at {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = __import__("tempfile").mkstemp(dir=str(path.parent), prefix=f".{path.name}-", suffix=".tmp")
+    tmp = Path(tmp_path)
+    try:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        try:
+            current: Optional[str] = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            current = None
+        if current != expected:
+            tmp.unlink()
+            return False
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def write_json_mcp_config(
     config_path: Path,
     entry: Dict[str, Any],
@@ -335,6 +433,8 @@ def write_json_mcp_config(
     - Refuses to write through a symlink at ``config_path`` or the backup.
     - Atomic write (tmpfile + rename) so concurrent readers see either the
       old or new file, never a torn one.
+    - Compare-before-rename: if another program (a running Claude Code) changed the file
+      while we merged, its version is re-read and merged again instead of being overwritten.
     - Backup file is chmod'd to 0o600 before content is written, since the
       original may contain a JWT in its env block.
     """
@@ -344,48 +444,53 @@ def write_json_mcp_config(
     config_path.parent.mkdir(parents=True, exist_ok=True)
 
     backup: Optional[Path] = None
-    existing: Dict[str, Any] = {}
-    original_text = ""
-    original_mode = 0o600
-    if config_path.exists():
-        try:
-            original_text = config_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise RuntimeError(
-                f"Could not read existing MCP config at {config_path}"
-            ) from exc
-        try:
-            original_mode = stat_module.S_IMODE(config_path.stat().st_mode)
-        except OSError:
-            original_mode = 0o600
-        try:
-            existing = json.loads(original_text or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"Existing config at {config_path} is invalid JSON; refusing to overwrite."
-            ) from exc
-        if not isinstance(existing, dict):
-            raise RuntimeError(
-                f"Existing config at {config_path} is not a JSON object — "
-                "refusing to overwrite. Move the file aside and re-run setup."
-            )
-        backup = _safe_backup(config_path, original_text, original_mode)
+    for _attempt in range(_CONFIG_WRITE_ATTEMPTS):
+        existing: Dict[str, Any] = {}
+        original_text: Optional[str] = None
+        original_mode = 0o600
+        if config_path.exists():
+            try:
+                original_text = config_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Could not read existing MCP config at {config_path}"
+                ) from exc
+            try:
+                original_mode = stat_module.S_IMODE(config_path.stat().st_mode)
+            except OSError:
+                original_mode = 0o600
+            try:
+                existing = json.loads(original_text or "{}")
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"Existing config at {config_path} is invalid JSON; refusing to overwrite."
+                ) from exc
+            if not isinstance(existing, dict):
+                raise RuntimeError(
+                    f"Existing config at {config_path} is not a JSON object — "
+                    "refusing to overwrite. Move the file aside and re-run setup."
+                )
+            if backup is None:
+                backup = _safe_backup(config_path, original_text, original_mode)
 
-    servers = existing.get("mcpServers")
-    if servers is None:
-        servers_dict: Dict[str, Any] = {}
-    elif isinstance(servers, dict):
-        servers_dict = dict(servers)
-    else:
-        raise RuntimeError(
-            f"Existing 'mcpServers' in {config_path} is not an object — "
-            "refusing to overwrite."
-        )
-    replaced = server_name in servers_dict
-    servers_dict[server_name] = entry
-    existing["mcpServers"] = servers_dict
-    _atomic_write_text(config_path, json.dumps(existing, indent=2) + "\n", mode=0o600)
-    return config_path, replaced, backup
+        servers = existing.get("mcpServers")
+        if servers is None:
+            servers_dict: Dict[str, Any] = {}
+        elif isinstance(servers, dict):
+            servers_dict = dict(servers)
+        else:
+            raise RuntimeError(
+                f"Existing 'mcpServers' in {config_path} is not an object — "
+                "refusing to overwrite."
+            )
+        replaced = server_name in servers_dict
+        servers_dict[server_name] = entry
+        existing["mcpServers"] = servers_dict
+        if _replace_if_unchanged(config_path, json.dumps(existing, indent=2) + "\n", original_text, mode=0o600):
+            return config_path, replaced, backup
+    raise RuntimeError(
+        f"{config_path} kept changing while Lightbulb updated it; close the program using it and try again."
+    )
 
 
 def default_claude_hooks_path(
@@ -518,6 +623,7 @@ def write_claude_hooks_config(
             company_ref=company_ref,
             project_ref=project_ref,
             profile=profile,
+            launcher=build_hook_launcher(),
         )
     except ValueError as exc:
         raise RuntimeError(f"Invalid Claude hooks in {settings_path}: {exc}") from exc
@@ -619,9 +725,11 @@ def render_codex_toml_block(
     jwt: Optional[str] = None,
     tenant_id: Optional[str] = None,
     cwd: Optional[Path] = None,
-    startup_timeout_sec: int = 15,
+    # A cold Python start on Windows (antivirus scanning the venv) can take well over 15 s; Codex then drops the server.
+    startup_timeout_sec: int = 60,
     tool_timeout_sec: int = 120,
     mcp_profile: str = DEFAULT_MCP_PROFILE,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> str:
     """Render the Codex-flavoured TOML block for the lightbulb MCP entry."""
     command, args = build_command_args()
@@ -650,6 +758,10 @@ def render_codex_toml_block(
     if jwt and tenant_id:
         lines.append(f'LIGHTBULB_JWT = "{_toml_escape(jwt)}"')
         lines.append(f'LIGHTBULB_TENANT_ID = "{_toml_escape(tenant_id)}"')
+    for key, value in (extra_env or {}).items():
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        lines.append(f'{key} = "{_toml_escape(value)}"')
     return "\n".join(lines) + "\n"
 
 
@@ -803,6 +915,8 @@ def install_codex_plugin(
         company_ref=company_ref,
         project_ref=project_ref,
         profile=profile,
+        mcp_command=build_command_args() if _prefer_python_module_launcher() else None,
+        cli_launcher=build_hook_launcher(),
     ).items():
         target = plugin_root / relative_path
         if target.is_symlink():
@@ -1106,6 +1220,14 @@ def run_setup(
             if candidate.target in SOVEREIGN_SETUP_TARGETS
         ]
     chosen = _pick_target(detected, target)
+    if chosen is None and target == ToolTarget.GENERIC:
+        # Any other MCP host: print the JSON entry to paste; there is no file to write.
+        chosen = DetectedTool(
+            target=ToolTarget.GENERIC,
+            config_path=None,
+            binary_path=None,
+            config_format="json",
+        )
     if chosen is None:
         print("\nSkipping config write. Generic snippet:")
         chosen = next(t for t in detected if t.target == ToolTarget.CODEX)

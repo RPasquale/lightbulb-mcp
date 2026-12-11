@@ -631,6 +631,7 @@ def device_login(
     poll_interval: float = 5.0,
     open_browser: bool = True,
     timeout: float = 15.0,
+    on_code: Any = None,
 ) -> tuple[JwtAuth, int]:
     """Authenticate via OAuth2 Device Authorization Grant (RFC 8628).
 
@@ -645,6 +646,8 @@ def device_login(
         poll_interval: Seconds between polls (default 5)
         open_browser: Whether to auto-open the verification URL
         timeout: HTTP request timeout
+        on_code: Called with the code and the page to approve it on, instead of printing them
+            (the desktop app shows them). The complete URL is given only when it is on ``base_url``.
 
     Returns:
         Tuple of (JwtAuth scoped to user's permissions, expires_in seconds)
@@ -682,8 +685,17 @@ def device_login(
         raise RuntimeError(f"Invalid device authorization response: {data}")
 
     # Step 2: Display instructions
-    print(f"\n  To authorize, visit: {verification_uri}", file=sys.stderr)
-    print(f"  Enter code: {user_code}\n", file=sys.stderr)
+    if on_code is not None:
+        try:
+            complete = _validate_redirect_url(verification_uri_complete, url) if verification_uri_complete else ""
+        except RuntimeError:
+            complete = ""
+        on_code({"user_code": user_code, "verification_uri": verification_uri, "verification_uri_complete": complete,
+                 "expires_in": int(expires_in)})
+        open_browser = False
+    else:
+        print(f"\n  To authorize, visit: {verification_uri}", file=sys.stderr)
+        print(f"  Enter code: {user_code}\n", file=sys.stderr)
 
     if open_browser and verification_uri_complete:
         try:

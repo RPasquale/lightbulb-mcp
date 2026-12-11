@@ -41,7 +41,7 @@ from uuid import uuid4
 
 import httpx
 
-from lightbulb.native_coding import NativeCodingClient
+from lightbulb.native_coding import NativeCodingAccountClient, NativeCodingClient
 from lightbulb._version import __version__
 from lightbulb.agent_ops import (
     AgentOpsProtocolError,
@@ -648,6 +648,39 @@ def _build_memory_regulation_payload(
     return payload
 
 
+# The business-primitive compiler writes this declarative policy into each step's config. The
+# Workflow Designer refuses `execution_policy` on an authored step (it is part of the server-owned
+# dispatch contract, which Spring attaches itself), so the designer projection leaves out exactly
+# that compiler-written block. Any other server-owned key is still sent and still refused.
+_COMPILER_EXECUTION_POLICY_KEYS = frozenset(
+    {
+        "use_lightbulb_tenant_company_rbac",
+        "use_existing_connectors",
+        "consequential_writes_require_hitl",
+        "direct_connector_write_without_approval",
+        "return_pending_approval_when_required",
+    }
+)
+
+
+def _designer_step_projection(steps: List[Any]) -> List[Dict[str, Any]]:
+    """The steps as the Workflow Designer stores them: the compiler's config.execution_policy left out."""
+    projected: List[Dict[str, Any]] = []
+    for step in steps:
+        clean = dict(step)
+        config = clean.get("config")
+        policy = config.get("execution_policy") if isinstance(config, Mapping) else None
+        if (
+            isinstance(policy, Mapping)
+            and policy
+            and set(policy) <= _COMPILER_EXECUTION_POLICY_KEYS
+            and all(isinstance(value, bool) for value in policy.values())
+        ):
+            clean["config"] = {key: value for key, value in config.items() if key != "execution_policy"}
+        projected.append(clean)
+    return projected
+
+
 def _workflow_author_payload(
     definition: Mapping[str, Any],
     *,
@@ -717,7 +750,9 @@ def _workflow_author_payload(
         ).strip(),
         # These are deliberately the already-compiled values. The SDK never turns
         # them back into prose or asks the server compiler to produce a second DSL.
-        "steps": steps,
+        # Only keys the server owns (for example config.execution_policy) are left
+        # out; the designer refuses them and Spring attaches its own contract.
+        "steps": _designer_step_projection(steps),
         "triggers": triggers,
         "defaults": defaults,
     }
@@ -3029,9 +3064,13 @@ class LightbulbClient:
             raise ValueError("Project coding harness response must be a JSON object")
         return result
 
-    def native_coding(self, project_id: str) -> NativeCodingClient:
+    def native_coding(self, project_id: str, *, company_id: str | None = None) -> NativeCodingClient:
         """Connect a user-owned Codex, Claude Code or Cursor runtime to Project tasks."""
-        return NativeCodingClient(self, project_id)
+        return NativeCodingClient(self, project_id, company_id=company_id)
+
+    def native_coding_account(self) -> NativeCodingAccountClient:
+        """Coding agents on the user's own devices, usable by every Project they can edit."""
+        return NativeCodingAccountClient(self)
 
     def request_project_native_coding_handoff(
         self, project_id: str, harness: str, *, expected_digest: str | None = None,
@@ -3280,6 +3319,25 @@ class LightbulbClient:
             connector_account_ref=account_ref,
             tool_name=connector_tool,
         )
+
+    def get_project_gateway_contract(
+        self,
+        project_id: str,
+        *,
+        company_id: str | None = None,
+    ) -> Dict[str, Any]:
+        """The project's connector gateway contract: connectors, operations with schemas, passthrough descriptors,
+        account aliases and environment variable names. It never carries a key or a provider token."""
+        project = _validate_marketplace_uuid(project_id, "project_id")
+        response = self._get_session().get(
+            f"{self._base_url}/api/projects/{project}/gateway/contract",
+            headers=self._exact_company_headers(company_id),
+        )
+        raise_if_error(response)
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ValueError("The gateway contract was not an object")
+        return body
 
     # Agent runtime configuration
 
@@ -7536,6 +7594,58 @@ class LightbulbClient:
         response=self._get_session().get(
             f"{self._base_url}/api/sdk-engine/projects/{_validate_id(project_id,'project_id')}/customer-events/inbound",
             headers=self._exact_company_headers(company_id),params=params)
+        raise_if_error(response)
+        return response.json()
+
+    # -- Folders shared from the person's own computer (the Lightbulb desktop app) --
+    # Reads run freely inside the shared folders; a change only waits for the person's approval in the app.
+
+    def local_files_folders(self) -> Dict[str, Any]:
+        """The folders the signed-in person shares from their computers, with a folder reference for each."""
+        response = self._get_session().get(f"{self._base_url}/api/local-folders/files/folders", headers=self._headers())
+        raise_if_error(response)
+        return response.json()
+
+    def local_files_list(self, folder: str, path: str = "", *, offset: int | None = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"folder": folder, "path": path}
+        if offset:
+            params["offset"] = int(offset)
+        response = self._get_session().get(f"{self._base_url}/api/local-folders/files/list", params=params, headers=self._headers())
+        raise_if_error(response)
+        return response.json()
+
+    def local_files_read(self, folder: str, path: str, *, max_bytes: int | None = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"folder": folder, "path": path}
+        if max_bytes:
+            params["maxBytes"] = int(max_bytes)
+        response = self._get_session().get(f"{self._base_url}/api/local-folders/files/read", params=params, headers=self._headers())
+        raise_if_error(response)
+        return response.json()
+
+    def local_files_search(self, query: str, *, folder: str | None = None, path: str | None = None,
+                           types: List[str] | None = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"query": query}
+        if folder:
+            params["folder"] = folder
+        if path:
+            params["path"] = path
+        if types:
+            params["types"] = list(types)[:20]
+        response = self._get_session().get(f"{self._base_url}/api/local-folders/files/search", params=params, headers=self._headers())
+        raise_if_error(response)
+        return response.json()
+
+    def propose_local_file_change(self, folder: str, path: str, *, operation: str = "write", content: str | None = None,
+                                  to: str | None = None, reason: str | None = None) -> Dict[str, Any]:
+        """Propose a change to a file in a shared folder. Nothing changes until the person approves it in Lightbulb."""
+        body: Dict[str, Any] = {"folder": folder, "path": path, "operation": operation}
+        if content is not None:
+            body["content"] = content
+        if to:
+            body["to"] = to
+        if reason:
+            body["reason"] = reason
+        response = self._get_session().post(f"{self._base_url}/api/local-folders/files/changes", json=body, headers=self._headers())
         raise_if_error(response)
         return response.json()
 

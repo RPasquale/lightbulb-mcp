@@ -1,5 +1,156 @@
 # Lightbulb SDK and MCP
 
+**One SDK line (0.39.0).** This release joins the planning and learning modules
+published in 0.27.0 to 0.38.0 with the commands the Lightbulb desktop app runs:
+`lightbulb connect-assistant` (connect Claude Code or Codex in one step),
+`lightbulb coding-agent` (run approved Project work with your own Codex or Claude
+Code) and `lightbulb gateway` (typed clients for a project's connector gateway),
+plus the local-files and project-gateway MCP tools. `python -m lightbulb ...`
+reaches the same CLI where the `lightbulb` launcher is blocked. Planning modules
+import without the optional `workflow-learning` extra and ask for it only when a
+solver or a learner runs.
+
+**Stock History (0.38.0).** `lightbulb.stock_history.import_stock_history`
+opens every stock position with the months before its first governed day from
+three host reads: the stock count, the invoice lines and the purchase history.
+The opening level is arithmetic (units counted, plus units invoiced since, less
+units received since) and the ledger marks it `reconstructed`; deliveries and
+invoiced sales replay in date order and the real count closes the replay with
+no variance. A history that cannot be true (a negative shelf, a delivery from
+another supplier, more transitions than a position holds) is not forced: the
+position opens from the count alone and the report says why. The inventory
+chain gains `invoiced_sales` and `invoiced_sale_receipt` for a business that
+sells on invoice, `past_purchase_receipt` and `open_purchase_receipt` for
+orders placed before the position was governed, and `supplier_order`, which
+sizes one supplier's whole order in whole cartons (`case_size`) up to the
+supplier's minimum order amount. The supplier scorecard and the stockout
+ledger read the replayed history, and `advance_many` applies a recorded
+history as one replay. Nothing here reads a provider or persists anything.
+
+**Credit Golden Loop (0.37.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.credit_planning` sets every trade customer's credit limit from
+learned default risk and learned orders at each limit:
+`default_scenarios` draws which customers stop paying in equally likely
+quarters (one past quarter's observed / predicted default rate scales every
+customer's risk, so a bad quarter is bad for many at once), and
+`plan_credit_limits` picks one rung of a limit ladder per customer as an exact
+MILP on SciPy HiGHS, maximising margin on the orders each limit allows minus
+expected write-offs and carrying cost, with at most one step up a quarter, the
+business's own credit headroom, a concentration cap and a chance constraint on
+quarterly write-offs. `simulate_credit` scores any limits against what
+happened and `paid_trades_rule` is the incumbent rule. Plans carry
+`external_action_authorized=False`. See `docs/credit-planning-golden-loop.md`
+and run `examples/trade_credit.py`.
+
+**Ad Spend Golden Loop (0.36.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.ad_spend_planning` turns a response curve learned per channel from a spend test into
+one exact spend plan for every channel (a gym, a clinic, a cafe buying customers through search
+ads, social ads, flyers and a referral bonus): `spend_response_scenarios` combines curve draws
+per channel (the learned curve, or a band of refits) with held-out weekly errors replayed for
+every channel at once (a quiet week is quiet everywhere, and a bigger spend never brings fewer
+customers), and `plan_ad_spend` chooses one spend level per channel per week from each channel's
+ladder, with one budget shared by every channel, an intake capacity per week (sign-ups beyond it
+are turned away) and an optional joint chance constraint that keeps the cost per customer under a
+target in every week, to maximise the expected value of the customers taken minus the spend (a
+two-stage stochastic MILP on SciPy HiGHS). `simulate_ad_spend` scores any plan against what
+actually came, so the plan can be re-made every week; `last_month_split` is the incumbent rule.
+It does not change `growth_channel_allocation`. Every plan is a proposal for human approval;
+nothing changes an ad budget. See [the loop guide](docs/ad-spend-planning-golden-loop.md) and run
+`python examples/ad_spend_month.py`.
+
+**Collections Golden Loop (0.34.0).** Install `lightbulb-sdk[workflow-learning]`. `lightbulb.collection_planning` plans a credit controller's chasing day from what each action actually changes: one binary `LearningTask` per action (automatic email, call, call with an instalment offer), trained on a randomised chasing test, gives every overdue invoice an uplift (`P(paid | call) − P(paid | email only)`); `uplift_scenarios` turns the pay probabilities into outcomes with a shared week and common random numbers; and `plan_collections` gives every invoice exactly one action as an exact MILP on SciPy HiGHS, within the controller's minutes, one call per customer, an offer budget, no offer on a disputed invoice, and an optional chance constraint that the cash collected covers a target such as the payroll gap. `simulate_collections` scores any choice and `biggest_first_rule` is the usual incumbent. Plans are proposals (`external_action_authorized=False`). See `docs/collection-planning-golden-loop.md` and `examples/chasing_day.py`.
+
+﻿**Quote Golden Loop (0.33.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.quote_planning` turns a learned win probability into one exact markup plan for every
+open quote, against the crew-days a business actually has (a kitchen fitter, an electrician, a
+cleaning firm): `win_scenarios` draws accept/decline scenarios from each request's probability
+of a yes at every markup on a ladder, with one random number per request (so a cheaper quote
+never wins less) and a shared logit shift from held-out weeks, and `plan_quotes` chooses one
+markup per request, or declines it, to maximise expected margin minus overtime, with must-quote
+repeat customers, an optional floor on the average markup and a chance constraint that no start
+week is overbooked beyond the overtime allowance in more than a given share of scenarios (a
+two-stage stochastic MILP on SciPy HiGHS). `simulate_quotes` scores any set of quotes against
+what customers did and the crews' calendar; `cost_plus_quotes` is the incumbent rule. It does
+not change `job_quote` or `markdown_planning`. Every plan is a proposal for human approval;
+nothing sends a quote. See [the loop guide](docs/quote-planning-golden-loop.md) and run
+`python examples/quote_week.py`.
+
+**Reorder Golden Loop (0.32.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.reorder_planning` turns demand learned per product into one exact order plan for a
+whole stockroom (a takeaway, a cafe, a corner shop): `demand_paths` replays one held-out week
+of every product's forecast errors at once (a busy week is busy for everything), and
+`plan_reorders` chooses whole cases per product per supplier order day, with per-product lead
+times and the order pipeline, joint supplier fees and minimum orders, one purchasing budget
+shared by every product, shared space per storage zone and optional fill-rate service levels,
+to maximise expected sales minus purchases, fees and holding (a two-stage stochastic MILP on
+SciPy HiGHS). `simulate_inventory` replays any order schedule against real demand and carries
+stock and the pipeline forward, so the plan can be re-made every order day; `min_max_orders`
+is the incumbent rule. It does not change `production_planning.plan_ingredient_order`, which
+still plans one ingredient into one store. Every plan is a proposal for human approval;
+nothing places an order. See [the loop guide](docs/reorder-golden-loop.md) and run
+`python examples/stockroom_orders.py`.
+
+**Markdown Golden Loop (0.31.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.markdown_planning` turns a learned price response into an exact markdown plan for
+stock that loses its value at a known time (a bakery at closing, short-dated groceries):
+`day_ratios` turns held-out days into one demand ratio each (a quiet afternoon is quiet at
+every price), `price_response_scenarios` draws demand at every price level with common
+random numbers (a deeper discount never sells fewer in the same scenario), and
+`plan_markdowns` picks one price per selling period, only ever going down and with a limit
+on changes, to maximise expected takings plus the salvage value of what is left, with an
+optional floor on the average price and an optional hard limit on the share of scenarios
+that bin more than a set amount (a two-stage stochastic MILP on SciPy HiGHS).
+`simulate_markdowns` scores any price plan against the demand that came. Every plan is a
+proposal for human approval; nothing changes a price. See [the loop guide](docs/markdown-golden-loop.md)
+and run `python examples/markdown_afternoon.py` for a synthetic bakery compared with a fixed
+four o'clock discount.
+
+**Booking Golden Loop (0.30.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.booking_planning` turns a learned show probability per client into an exact
+overbooking plan for a business that sells time in slots (a clinic, a salon, a tutor):
+`day_shifts` turns held-out days into one logit shift each (a bad day is bad for
+everyone), `attendance_scenarios` draws equally likely show / no-show outcomes from the
+learned probabilities and those shifts, and `plan_overbooking` books waitlist clients
+into slots on top of the existing diary to maximise expected revenue minus the cost of
+clients waiting, overtime and idle time, with an optional hard limit on the share of
+scenarios in which anyone waits longer than the promise (a two-stage stochastic MILP with
+an exact first-come-first-served queue, on SciPy HiGHS). `simulate_diary` scores any diary
+against who actually came. Every plan is a proposal for human approval; nothing books,
+messages or charges anyone. See [the loop guide](docs/booking-golden-loop.md) and run
+`python examples/booking_diary.py` for a synthetic clinic compared with one client per slot.
+
+**Cash Runway Golden Loop (0.29.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.cash_planning` turns learned payment timing into an exact payment plan:
+`receipt_scenarios` builds equally likely daily cash-in paths from the out-of-sample
+errors of a days-to-pay model (one past month per scenario, so slow months stay slow),
+and `plan_payments` chooses the day to pay every bill (early for a discount, on time,
+or late for a fee) to minimise expected cost, credit-line interest and shortfall below
+a cash floor, with an optional hard limit on the share of scenarios that breach it
+(a two-stage stochastic MILP on SciPy HiGHS). `simulate_cash` scores any schedule
+against the cash that actually arrived. Every plan is a proposal for human approval;
+nothing pays, transfers or borrows. See [the loop guide](docs/cash-runway-golden-loop.md)
+and run `python examples/cash_runway.py` for a synthetic firm compared with paying
+every bill on its due date.
+
+**Production Planning Golden Loop (0.28.0).** Install `lightbulb-sdk[workflow-learning]`.
+`lightbulb.production_planning` turns learned demand into exact discrete plans:
+`demand_scenarios` builds equally likely scenarios from out-of-sample forecast errors,
+`plan_production` chooses whole batches that maximise expected profit under hard
+resource limits and optional fill targets, and `plan_roster` (with sick-call re-plans),
+`plan_ingredient_order` and `plan_delivery_slots` solve the follow-on staffing, ordering
+and delivery assignments as mixed-integer programs (SciPy HiGHS). Every result is a
+proposal for human approval; nothing orders, schedules, messages or pays. See
+[the loop guide](docs/production-planning-golden-loop.md) and run
+`python examples/production_planning.py` for a synthetic bakery comparison against a
+rule of thumb on held-out weeks.
+
+**Payroll review planning (0.27.0).** Install `lightbulb-sdk[workflow-learning]`.
+Use `lightbulb.payroll_review.plan_payroll_review` to allocate one reviewer's
+time before cutoff using historical review durations and case priorities.
+The result identifies selected, deferred and insufficient-history cases.
+The planner has no payment or approval side effects. Run
+`python examples/payroll_review_capacity.py` for a synthetic FIFO comparison.
+
 **Workflow learning (0.26.0):** collect decision-time inputs and measured outcomes,
 evaluate statistical models, and use their evidence with an installed local LLM.
 Install `lightbulb-sdk[workflow-learning]`; see the
@@ -22,19 +173,6 @@ For partner-facing setup, governance, and hosted MCP guidance, see the Lightbulb
 https://www.lightbulbpartners.com/developers
 
 > Starting in 0.14, Connector Execution, executable primitives, durable custom-project runtime contracts, runtime telemetry, and connector conformance are supported SDK surfaces. The broad endpoint client remains beta. `AsyncLightbulbClient` provides complete behavioral parity, with hot paths async-native and long-tail methods thread-forwarded. Pin a minor version for production projects.
-
-## 0.25.5 source candidate
-
-Adds book backfill, owner digest, books and labour evidence, a recurring sales
-ledger, owner mandate, growth goals, the company gym and the collections loop.
-The platform also admits raw monthly Xero reports as governed reads for the
-company worker. Publication remains subject to complete package acceptance.
-
-QuickBooks Online books now read into the same sealed snapshot as Xero's
-(`company_books`, `company_backfill`, and `company_bootstrap` from QuickBooks'
-company info), and `company_team` builds the team from the payroll's governed
-pages: each worker's hours and the cost of their hour, as the profiles every
-staffing document uses when none are passed.
 
 ## Start here
 
@@ -151,6 +289,26 @@ candidate; development source does not establish publication.
 | `lightbulb-mcp` | MCP server over stdio for Claude Code, Codex, Cursor, and other MCP hosts |
 | `lightbulb-company-worker` | Durable observation and cadence worker; introduced in the 0.23 source line |
 
+### Windows with Smart App Control on, and macOS
+
+Smart App Control blocks the unsigned `lightbulb.exe` launcher that pip creates
+in your environment's `Scripts` folder. Run `python -m lightbulb ...` instead of
+`lightbulb ...`, using the same subcommands and options:
+
+```powershell
+python -m lightbulb setup
+python -m lightbulb version
+```
+
+On macOS, `python3 -m lightbulb ...` works the same way if the `lightbulb`
+command is blocked or not on your PATH.
+
+`lightbulb-mcp.exe` is blocked the same way, and macOS desktop apps do not
+inherit your shell's PATH. On both systems, setup configures MCP servers and
+Continuum hooks to start your environment's Python directly. If a config written
+by an earlier version uses `lightbulb-mcp` or `lightbulb context-hook`, re-run
+setup.
+
 ## Quick start — connect an MCP host
 
 ```bash
@@ -158,6 +316,10 @@ python -m pip install --upgrade lightbulb-sdk
 lightbulb setup
 lightbulb version
 ```
+
+On Windows with Smart App Control on, run `python -m lightbulb setup` and
+`python -m lightbulb version` instead (see [above](#windows-with-smart-app-control-on-and-macos)).
+On macOS, `python3 -m lightbulb ...` works the same way.
 
 `lightbulb setup` is an interactive wizard: device-flow login (browser handles MFA), probe `/api/users/me`, then merge a `lightbulb` MCP server entry into Claude Code (`.mcp.json` / `.claude.json`), Codex (`~/.codex/config.toml`), or Cursor (`~/.cursor/mcp.json`). For Claude Code it also installs Lightbulb Continuum lifecycle hooks in `~/.claude/settings.json` (user target) or `.claude/settings.json` (project target). Existing servers, Claude settings, and unrelated hooks are preserved; backups use `.bak`.
 
@@ -3148,6 +3310,19 @@ The wheel ships `py.typed` for Pyright/mypy consumers.
 These notes describe source versions. Publication dates and downloadable
 artifacts are recorded in the [PyPI release history](https://pypi.org/project/lightbulb-sdk/#history)
 and the developer reference's release panel.
+
+### 0.25.5
+
+Adds book backfill, owner digest, books and labour evidence, a recurring sales
+ledger, owner mandate, growth goals, the company gym and the collections loop.
+The platform also admits raw monthly Xero reports as governed reads for the
+company worker.
+
+QuickBooks Online books now read into the same sealed snapshot as Xero's
+(`company_books`, `company_backfill`, and `company_bootstrap` from QuickBooks'
+company info), and `company_team` builds the team from the payroll's governed
+pages: each worker's hours and the cost of their hour, as the profiles every
+staffing document uses when none are passed.
 
 ### 0.25.0 candidate
 

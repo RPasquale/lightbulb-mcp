@@ -198,8 +198,24 @@ def claude_plugin_manifest(profile: str | None = None) -> str:
     return json.dumps(manifest, indent=2) + "\n"
 
 
-def plugin_mcp_config(base_url: str, *, profile: str | None = None) -> str:
-    """Return the plugin-scoped MCP config JSON."""
+HOSTED_BASE_URL = "https://agents.lightbulbpartners.com"
+
+
+def plugin_mcp_config(
+    base_url: str,
+    *,
+    profile: str | None = None,
+    mcp_command: tuple[str, list[str]] | None = None,
+) -> str:
+    """Return the plugin-scoped MCP config JSON.
+
+    The hosted address serves MCP and account pages but not the REST API the local command calls, so it is
+    reached directly. Any other address is a customer's own deployment, reached through the local command.
+    """
+    if base_url.rstrip("/") == HOSTED_BASE_URL:
+        config = {"mcpServers": {"lightbulb": {"type": "http", "url": HOSTED_BASE_URL + "/mcp/lightbulb"}}}
+        return json.dumps(config, indent=2) + "\n"
+    command, args = mcp_command or ("lightbulb-mcp", [])
     normalized_profile = _normalized_profile(profile)
     env = {
         "LIGHTBULB_URL": base_url.rstrip("/"),
@@ -210,8 +226,8 @@ def plugin_mcp_config(base_url: str, *, profile: str | None = None) -> str:
     config = {
         "mcpServers": {
             "lightbulb": {
-                "command": "lightbulb-mcp",
-                "args": [],
+                "command": command,
+                "args": list(args),
                 "env": env,
             }
         }
@@ -225,13 +241,13 @@ def plugin_hooks(
     company_ref: str | None = None,
     project_ref: str | None = None,
     profile: str | None = None,
+    cli_launcher: list[str] | None = None,
 ) -> str:
     """Return lifecycle hooks that capture and rehydrate private context."""
+    # No --host: this plugin serves Codex and Claude Code, so the hook detects which one runs it.
     argv = [
-        "lightbulb",
+        *(cli_launcher or ["lightbulb"]),
         "context-hook",
-        "--host",
-        "codex",
         "--url",
         base_url.rstrip("/"),
     ]
@@ -252,8 +268,8 @@ def plugin_hooks(
 
     hooks = {
         "description": (
-            "Lightbulb Continuum captures bounded Codex lifecycle events and "
-            "rehydrates relevant private working context."
+            "Lightbulb Continuum captures bounded coding-agent lifecycle events "
+            "and rehydrates relevant private working context."
         ),
         "hooks": {
             "SessionStart": [
@@ -722,17 +738,20 @@ def plugin_files(
     company_ref: str | None = None,
     project_ref: str | None = None,
     profile: str | None = None,
+    mcp_command: tuple[str, list[str]] | None = None,
+    cli_launcher: list[str] | None = None,
 ) -> Dict[str, str]:
     """Return plugin files keyed by path relative to the plugin root."""
     return {
         ".codex-plugin/plugin.json": plugin_manifest(profile),
         ".claude-plugin/plugin.json": claude_plugin_manifest(profile),
-        ".mcp.json": plugin_mcp_config(base_url, profile=profile),
+        ".mcp.json": plugin_mcp_config(base_url, profile=profile, mcp_command=mcp_command),
         "hooks/hooks.json": plugin_hooks(
             base_url,
             company_ref=company_ref,
             project_ref=project_ref,
             profile=profile,
+            cli_launcher=cli_launcher,
         ),
         "skills/lightbulb/SKILL.md": plugin_skill(profile),
         "skills/shopify-store-builder/SKILL.md": store_builder_plugin_skill(profile),

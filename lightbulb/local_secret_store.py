@@ -24,6 +24,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import uuid
 from ctypes import wintypes
@@ -35,6 +36,20 @@ _NATIVE_RECORD_SCHEMA = "lightbulb.local-native-secret-record.v1"
 _HEADLESS_KEYRING_SCHEMA = "lightbulb.local-secret-keyring.v1"
 _KEYRING_ENV = "LIGHTBULB_LOCAL_SECRET_KEYRING_FILE"
 _BACKEND_ENV = "LIGHTBULB_LOCAL_SECRET_BACKEND"
+_WSL_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+_WSL_DPAPI_SECONDS = 60
+# Reads what it works on from stdin, so neither the secret nor its ciphertext is ever on a command line.
+_WSL_DPAPI_SCRIPT = (
+    "$ErrorActionPreference='Stop';"
+    "Add-Type -AssemblyName System.Security;"
+    "$parts=[Console]::In.ReadToEnd().Trim().Split(' ');"
+    "$data=[Convert]::FromBase64String($parts[1]);"
+    "$entropy=[Convert]::FromBase64String($parts[2]);"
+    "$scope=[Security.Cryptography.DataProtectionScope]::CurrentUser;"
+    "if($parts[0] -eq 'protect'){$out=[Security.Cryptography.ProtectedData]::Protect($data,$entropy,$scope)}"
+    "else{$out=[Security.Cryptography.ProtectedData]::Unprotect($data,$entropy,$scope)};"
+    "[Console]::Out.Write([Convert]::ToBase64String($out))"
+)
 _MAX_KEYRING_BYTES = 64 * 1024
 _MAX_KEYS = 16
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -43,6 +58,19 @@ _PURPOSE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
 
 class LocalSecretProtectionError(RuntimeError):
     """Raised when a local secret cannot be protected without weakening policy."""
+
+
+def wsl_version() -> int:
+    """1 or 2 when running under the Windows Subsystem for Linux, otherwise 0."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8").lower()
+    except OSError:
+        return 0
+    if "microsoft" not in release:
+        return 0
+    return 2 if "wsl2" in release or "microsoft-standard" in release else 1
 
 
 def protect_secret(
@@ -57,8 +85,9 @@ def protect_secret(
     normalized_purpose = _validate_purpose(purpose)
     context_digest = _context_digest(context)
     backend = _selected_backend()
-    if backend == "windows-dpapi-current-user":
-        protected = _dpapi_protect(
+    if backend in {"windows-dpapi-current-user", "wsl-windows-dpapi"}:
+        protect = _dpapi_protect if backend == "windows-dpapi-current-user" else _wsl_dpapi_protect
+        protected = protect(
             secret,
             entropy=_associated_material(normalized_purpose, context_digest),
         )
@@ -122,9 +151,10 @@ def unprotect_secret(
     normalized_purpose = _validate_purpose(purpose)
     context_digest = _context_digest(context)
     backend = _validate_envelope(envelope, context_digest)
-    if backend == "windows-dpapi-current-user":
+    if backend in {"windows-dpapi-current-user", "wsl-windows-dpapi"}:
         ciphertext = _required_b64(envelope, "ciphertext")
-        return _dpapi_unprotect(
+        unprotect = _dpapi_unprotect if backend == "windows-dpapi-current-user" else _wsl_dpapi_unprotect
+        return unprotect(
             ciphertext,
             entropy=_associated_material(normalized_purpose, context_digest),
         )
@@ -243,6 +273,15 @@ def _selected_backend() -> str:
             if os.getenv(_KEYRING_ENV, "").strip():
                 _require_headless_keyring_path()
                 return "headless-aes256-gcm"
+            if wsl_version() == 2:
+                if os.path.isfile(_WSL_POWERSHELL):
+                    return "wsl-windows-dpapi"
+                raise LocalSecretProtectionError(
+                    "On WSL2 Lightbulb protects local credentials with Windows DPAPI through "
+                    f"powershell.exe, which is not at {_WSL_POWERSHELL}. Turn Windows interop "
+                    "and the C: automount back on, or install and unlock a Secret Service such "
+                    "as gnome-keyring; plaintext credential storage is prohibited."
+                ) from None
             raise LocalSecretProtectionError(
                 "No Linux Secret Service is available. Headless sovereign devices "
                 f"must mount a governed keyring and set {_KEYRING_ENV}; plaintext "
@@ -416,6 +455,7 @@ def _validate_envelope(
     backend = envelope.get("backend")
     allowed = {
         "windows-dpapi-current-user",
+        "wsl-windows-dpapi",
         "macos-keychain",
         "linux-secret-service",
         "headless-aes256-gcm",
@@ -426,6 +466,12 @@ def _validate_envelope(
         )
     fields_by_backend = {
         "windows-dpapi-current-user": {
+            "schema",
+            "backend",
+            "context_sha256",
+            "ciphertext",
+        },
+        "wsl-windows-dpapi": {
             "schema",
             "backend",
             "context_sha256",
@@ -631,6 +677,49 @@ def _blob(raw: bytes) -> tuple[_DataBlob, Any]:
         ),
         buffer,
     )
+
+
+def _wsl_dpapi(operation: str, data: bytes, entropy: bytes) -> bytes:
+    """Windows DPAPI for the Windows user this WSL2 distribution belongs to, reached through interop.
+
+    A coding agent's sandbox cannot start Windows programs, which is why the coding-agent gate needs its seccomp filter.
+    """
+    if not os.path.isfile(_WSL_POWERSHELL):
+        raise LocalSecretProtectionError(
+            f"Windows DPAPI is out of reach: powershell.exe is not at {_WSL_POWERSHELL}"
+        )
+    request = b" ".join((operation.encode(), base64.b64encode(data), base64.b64encode(entropy)))
+    try:
+        completed = subprocess.run(
+            [_WSL_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", _WSL_DPAPI_SCRIPT],
+            input=request,
+            capture_output=True,
+            timeout=_WSL_DPAPI_SECONDS,
+            cwd="/mnt/c" if os.path.isdir("/mnt/c") else None,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LocalSecretProtectionError(
+            f"Windows DPAPI could not be reached from WSL2 ({type(exc).__name__})"
+        ) from exc
+    if completed.returncode != 0:
+        raise LocalSecretProtectionError(
+            f"Windows DPAPI refused to {operation} the local credential"
+        )
+    try:
+        return base64.b64decode(completed.stdout.strip(), validate=True)
+    except ValueError as exc:
+        raise LocalSecretProtectionError(
+            "Windows DPAPI returned something unreadable"
+        ) from exc
+
+
+def _wsl_dpapi_protect(secret: bytes, *, entropy: bytes) -> bytes:
+    return _wsl_dpapi("protect", secret, entropy)
+
+
+def _wsl_dpapi_unprotect(ciphertext: bytes, *, entropy: bytes) -> bytes:
+    return _wsl_dpapi("unprotect", ciphertext, entropy)
 
 
 def _dpapi_protect(secret: bytes, *, entropy: bytes) -> bytes:

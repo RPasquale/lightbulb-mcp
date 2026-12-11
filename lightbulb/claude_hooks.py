@@ -8,7 +8,7 @@ remain in :mod:`lightbulb.setup` alongside the existing MCP config writers.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Tuple
+from typing import Any, Dict, Mapping, Sequence, Tuple
 
 from lightbulb.context_hook import (
     HOST_HOOK_TIMEOUT_SECONDS,
@@ -31,14 +31,18 @@ def hook_groups(
     company_ref: str | None = None,
     project_ref: str | None = None,
     profile: str | None = None,
+    launcher: Sequence[str] | None = None,
 ) -> Dict[str, list[dict[str, Any]]]:
     """Return Claude Code lifecycle groups for the Continuum adapter.
 
     Exec form (``command`` plus ``args``) avoids shell parsing and is the
-    portable Claude Code representation for literal arguments.
+    portable Claude Code representation for literal arguments.  ``launcher``
+    replaces the ``lightbulb`` console script with another argv prefix.
     """
 
+    executable, *launcher_args = launcher or ["lightbulb"]
     args = [
+        *launcher_args,
         "context-hook",
         "--host",
         "claude_code",
@@ -52,7 +56,7 @@ def hook_groups(
     def handler(status: str) -> dict[str, Any]:
         return {
             "type": "command",
-            "command": "lightbulb",
+            "command": executable,
             "args": list(args),
             "timeout": HOST_HOOK_TIMEOUT_SECONDS,
             "statusMessage": status,
@@ -93,7 +97,11 @@ def _is_continuum_handler(value: Any) -> bool:
     if isinstance(args, list):
         executable = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
         normalized_args = [str(item) for item in args]
-        if executable in {"lightbulb", "lightbulb.exe"}:
+        runs_module = any(
+            pair == ("-m", "lightbulb")
+            for pair in zip(normalized_args, normalized_args[1:])
+        )
+        if runs_module or executable in {"lightbulb", "lightbulb.exe"}:
             for index, argument in enumerate(normalized_args[:-1]):
                 if argument == "--host" and normalized_args[index + 1] == "claude_code":
                     return "context-hook" in normalized_args
@@ -120,6 +128,7 @@ def merge_hooks(
     company_ref: str | None = None,
     project_ref: str | None = None,
     profile: str | None = None,
+    launcher: Sequence[str] | None = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Replace only Lightbulb's own hook handlers and preserve all others."""
 
@@ -130,6 +139,7 @@ def merge_hooks(
         company_ref=company_ref,
         project_ref=project_ref,
         profile=profile,
+        launcher=launcher,
     )
 
     for event in HOOK_EVENTS:

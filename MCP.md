@@ -33,6 +33,14 @@ Equivalent:
 python -m lightbulb.mcp_server
 ```
 
+On Windows with Smart App Control on, the unsigned `lightbulb.exe` and
+`lightbulb-mcp.exe` launchers are blocked. Run `python -m lightbulb ...` instead
+of `lightbulb ...`. On macOS, `python3 -m lightbulb ...` works the same way if
+the command is blocked or not on your PATH, and desktop apps do not inherit your
+shell's PATH. On both systems, setup configures MCP servers and Continuum hooks
+to start your environment's Python directly. If a config written by an earlier
+version uses `lightbulb-mcp` or `lightbulb context-hook`, re-run setup.
+
 The host should spawn this command with **stdio** transport (default MCP). Example `.mcp.json` fragment:
 
 ```json

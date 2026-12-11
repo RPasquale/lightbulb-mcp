@@ -55,6 +55,9 @@ _HUNDRED = Decimal("100")
 _PCT = Decimal("0.01")
 
 
+MAX_PURCHASE_DETAIL = 500  # the row grades every purchase; a long history lists only its most recent ones
+
+
 class SupplierScorecardError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
@@ -153,7 +156,8 @@ class SupplierRow(StrictModel):
     write_down_total: Decimal
     grade: SupplierGrade
     rationale: ShortText
-    purchases_detail: tuple[PurchaseRecord, ...] = Field(default_factory=tuple, max_length=500)
+    purchases_detail: tuple[PurchaseRecord, ...] = Field(default_factory=tuple, max_length=MAX_PURCHASE_DETAIL)
+    purchases_detail_omitted: int | None = Field(default=None, ge=1)
 
     @field_validator("purchases_detail", mode="before")
     @classmethod
@@ -216,7 +220,9 @@ def _purchases(state: Any, policy: Any) -> list[dict[str, Any]]:
     """Every purchase the position committed, paired with its proposal, receipts, and landed costs from the replayed history."""
 
     orders: list[dict[str, Any]] = []
+    past: dict[str, dict[str, Any]] = {}
     expected: str | None = None
+    own: dict[str, Any] | None = None  # the position's own open purchase; further purchases are carried beside it
     for item in state.transition_history:
         command = detached(item.command) if not isinstance(item, Mapping) else dict(item["command"])
         event = str(command.get("event"))
@@ -226,18 +232,36 @@ def _purchases(state: Any, policy: Any) -> list[dict[str, Any]]:
             expected = receipt.get("expected_receipt_at")
         elif event == "commit_purchase":
             orders.append({"po_ref": str(receipt["po_ref"]), "sku_ref": str(state.ledger.sku_ref), "committed_at": at, "expected_at": expected, "quantity": Decimal(str(receipt["quantity"])), "unit_price": Decimal(str(receipt["unit_price"])), "standard_unit_cost": Decimal(str(policy.standard_unit_cost)), "received_quantity": Decimal("0"), "received_at": None, "days_late": None, "lead_days": None, "policy_lead_days": int(policy.lead_time_days), "freight": Decimal("0"), "duty": Decimal("0")})
-            expected = None
-        elif event == "receive" and orders:
+            expected, own = None, orders[-1]
+        elif event == "adopt_open_purchase":
+            # an order already open when the position was first governed here: the host's own order date and expected date
+            orders.append({"po_ref": str(receipt["po_ref"]), "sku_ref": str(state.ledger.sku_ref), "committed_at": str(receipt["ordered_at"]), "expected_at": receipt.get("expected_receipt_at"), "quantity": Decimal(str(receipt["quantity"])), "unit_price": Decimal(str(receipt["unit_price"])), "standard_unit_cost": Decimal(str(policy.standard_unit_cost)), "received_quantity": Decimal("0"), "received_at": None, "days_late": None, "lead_days": None, "policy_lead_days": int(policy.lead_time_days), "freight": Decimal("0"), "duty": Decimal("0")})
+            expected, own = None, (own or orders[-1])
+        elif event == "order_again":
+            orders.append({"po_ref": str(receipt["po_ref"]), "sku_ref": str(state.ledger.sku_ref), "committed_at": at, "expected_at": receipt.get("expected_receipt_at"), "quantity": Decimal(str(receipt["quantity"])), "unit_price": Decimal(str(receipt["unit_price"])), "standard_unit_cost": Decimal(str(policy.standard_unit_cost)), "received_quantity": Decimal("0"), "received_at": None, "days_late": None, "lead_days": None, "policy_lead_days": int(policy.lead_time_days), "freight": Decimal("0"), "duty": Decimal("0")})
+        elif event in ("receive", "receive_further") and orders:
             order = next((row for row in reversed(orders) if row["po_ref"] == str(receipt.get("po_ref"))), orders[-1])
             order["received_quantity"] += Decimal(str(receipt["received_quantity"]))
             order["received_at"] = str(receipt["received_at"])
             if order["expected_at"]:
                 order["days_late"] = (parsed(order["received_at"]) - parsed(str(order["expected_at"]))).days
             order["lead_days"] = (parsed(order["received_at"]) - parsed(order["committed_at"])).days
-        elif event == "record_landed_cost" and orders:
-            orders[-1]["freight"] += Decimal(str(receipt.get("freight_amount") or "0"))
-            orders[-1]["duty"] += Decimal(str(receipt.get("duty_amount") or "0"))
-    return orders
+        elif event in ("record_landed_cost", "record_further_landed_cost") and orders:
+            if event == "record_further_landed_cost":
+                billed = next((row for row in reversed(orders) if row["po_ref"] == str(receipt.get("po_ref"))), orders[-1])
+            else:
+                billed, own = (own or orders[-1]), None
+            billed["freight"] += Decimal(str(receipt.get("freight_amount") or "0"))
+            billed["duty"] += Decimal(str(receipt.get("duty_amount") or "0"))
+        elif event == "record_past_purchase":
+            # an order placed before the position was governed here, graded on the dates the host recorded; deliveries of one order add up
+            order = past.setdefault(str(receipt["po_ref"]), {"po_ref": str(receipt["po_ref"]), "sku_ref": str(state.ledger.sku_ref), "committed_at": str(receipt["ordered_at"]), "expected_at": receipt.get("expected_receipt_at"), "quantity": Decimal(str(receipt["quantity"])), "unit_price": Decimal(str(receipt["unit_price"])), "standard_unit_cost": Decimal(str(policy.standard_unit_cost)), "received_quantity": Decimal("0"), "received_at": None, "days_late": None, "lead_days": None, "policy_lead_days": int(policy.lead_time_days), "freight": Decimal("0"), "duty": Decimal("0")})
+            order["received_quantity"] += Decimal(str(receipt["received_quantity"]))
+            order["received_at"] = str(receipt["received_at"])
+            if order["expected_at"]:
+                order["days_late"] = (parsed(order["received_at"]) - parsed(str(order["expected_at"]))).days
+            order["lead_days"] = (parsed(order["received_at"]) - parsed(order["committed_at"])).days
+    return sorted([*orders, *past.values()], key=lambda order: parsed(order["committed_at"])) if past else orders
 
 
 def build_supplier_scorecard(plan: SupplierScorecardPlan | Mapping[str, Any], *, inventory_states: Sequence[tuple[Any, Any]], window_start: str, window_end: str, as_of: str) -> SupplierScorecard:
@@ -313,7 +337,7 @@ def build_supplier_scorecard(plan: SupplierScorecardPlan | Mapping[str, Any], *,
         if share > parsed_plan.single_source_share_percent:
             rationale += f"; single-source exposure: {share}% of positions"
         counts[grade] = counts.get(grade, 0) + 1
-        rows.append({"supplier_ref": supplier_ref, "positions": row["positions"], "share_of_positions_percent": str(share), "purchases": len(orders), "open_purchases": len(orders) - len(received), "committed_units": str(committed_units), "received_units": str(received_units), "fill_rate_percent": None if fill is None else str(fill), "receipts": len(received), "on_time_receipts": on_time, "on_time_percent": None if on_time_pct is None else str(on_time_pct), "average_days_late": None if avg_late is None else str(avg_late), "average_lead_days": None if avg_lead is None else str(avg_lead), "policy_lead_days": None if policy_lead is None else str(policy_lead), "committed_amount": str(committed_amount), "price_variance_percent": None if price_variance is None else str(price_variance), "landed_premium": str(premium), "landed_premium_percent": None if premium_pct is None else str(premium_pct), "shrinkage_value": str(_money(row["shrinkage"])), "write_down_total": str(_money(row["write_down"])), "grade": grade, "rationale": rationale[:300], "purchases_detail": [{**order, "quantity": str(order["quantity"]), "unit_price": str(order["unit_price"]), "standard_unit_cost": str(order["standard_unit_cost"]), "received_quantity": str(order["received_quantity"]), "freight": str(_money(order["freight"])), "duty": str(_money(order["duty"]))} for order in orders]})
+        rows.append({"supplier_ref": supplier_ref, "positions": row["positions"], "share_of_positions_percent": str(share), "purchases": len(orders), "open_purchases": len(orders) - len(received), "committed_units": str(committed_units), "received_units": str(received_units), "fill_rate_percent": None if fill is None else str(fill), "receipts": len(received), "on_time_receipts": on_time, "on_time_percent": None if on_time_pct is None else str(on_time_pct), "average_days_late": None if avg_late is None else str(avg_late), "average_lead_days": None if avg_lead is None else str(avg_lead), "policy_lead_days": None if policy_lead is None else str(policy_lead), "committed_amount": str(committed_amount), "price_variance_percent": None if price_variance is None else str(price_variance), "landed_premium": str(premium), "landed_premium_percent": None if premium_pct is None else str(premium_pct), "shrinkage_value": str(_money(row["shrinkage"])), "write_down_total": str(_money(row["write_down"])), "grade": grade, "rationale": rationale[:300], "purchases_detail": [{**order, "quantity": str(order["quantity"]), "unit_price": str(order["unit_price"]), "standard_unit_cost": str(order["standard_unit_cost"]), "received_quantity": str(order["received_quantity"]), "freight": str(_money(order["freight"])), "duty": str(_money(order["duty"]))} for order in sorted(orders, key=lambda order: parsed(order["committed_at"]))[-MAX_PURCHASE_DETAIL:]], **({"purchases_detail_omitted": len(orders) - MAX_PURCHASE_DETAIL} if len(orders) > MAX_PURCHASE_DETAIL else {})})
     order = {"replace": 0, "watch": 1, "unproven": 2, "reliable": 3}
     rows.sort(key=lambda row: (order[row["grade"]], -Decimal(row["committed_amount"]), row["supplier_ref"]))
     recommendations = [f"{row['supplier_ref']}: {row['grade']}; {row['rationale']}" for row in rows if row["grade"] in ("replace", "watch") or "single-source" in row["rationale"]][:24]

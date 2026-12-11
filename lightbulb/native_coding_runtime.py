@@ -1,6 +1,7 @@
-"""Crash-conscious integration seam for the forthcoming local runtime.
+"""Crash-conscious integration seam between Lightbulb's channel and a local runtime.
 
 Drivers implement native execution; this module never spawns a vendor process.
+``lightbulb.native_coding_drivers`` has the Codex and Claude Code drivers.
 All three adapters require the same idempotent start, inspection, cancellation,
 lease enforcement and exact-question decision capabilities.
 """
@@ -31,6 +32,10 @@ class RuntimeSnapshot:
     test_results: list[str] = field(default_factory=list)
     pull_request_url: str | None = None
     commit_sha: str | None = None
+    # For a question: "approval" (yes or no) or "clarification" (the agent asks for a typed answer).
+    question_kind: str = ""
+    # Revision 3: bounded, redacted files for Lightbulb to keep with the task: {"kind", "name", "content", "truncated"}.
+    evidence: list[dict[str, Any]] = field(default_factory=list)
 
 
 class NativeRuntimeDriver(Protocol):
@@ -39,14 +44,15 @@ class NativeRuntimeDriver(Protocol):
     start_once durably binds task_id before launching and never creates a second
     execution for that ID. inspect returns unknown when absence cannot be proven.
     The driver must pause execution itself at lease expiry, even if this client dies.
-    answer_once must bind question_ref and ignore identical replayed decisions.
+    answer_once must bind question_ref and ignore identical replayed decisions. It receives ``answer``, the
+    user's typed answer, only when there is one; drivers that do not take it still work for yes-or-no questions.
     """
     def start_once(self, task_id: str, packet: dict[str, Any], lease_expires_at: str) -> RuntimeSnapshot: ...
     def inspect(self, task_id: str) -> RuntimeSnapshot: ...
     def renew_lease(self, task_id: str, lease_expires_at: str) -> None: ...
     def pause(self, task_id: str) -> None: ...
     def cancel(self, task_id: str) -> RuntimeSnapshot: ...
-    def answer_once(self, task_id: str, question_ref: str, approved: bool) -> RuntimeSnapshot: ...
+    def answer_once(self, task_id: str, question_ref: str, approved: bool, answer: str | None = None) -> RuntimeSnapshot: ...
 
 
 class NativeRuntimeAdapter:
@@ -89,6 +95,7 @@ class NativeCodingJournal:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS native_tasks (namespace TEXT, task TEXT, phase TEXT NOT NULL, protected TEXT NOT NULL, PRIMARY KEY(namespace,task))")
         self.db.execute("CREATE TABLE IF NOT EXISTS native_cursor (namespace TEXT PRIMARY KEY, last_task TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS native_scope (namespace TEXT PRIMARY KEY, company TEXT NOT NULL)")
         self.db.commit()
 
     @contextmanager
@@ -122,6 +129,16 @@ class NativeCodingJournal:
     def unfinished(self) -> list[str]:
         return [row[0] for row in self.db.execute("SELECT task FROM native_tasks WHERE namespace=? AND phase!='finished'", (self.namespace,))]
 
+    def remember_company(self, company: str) -> None:
+        """Keep the company of this Project so unfinished work can still be reported after it leaves the inbox."""
+        with self.db:
+            self.db.execute("INSERT INTO native_scope VALUES (?,?) ON CONFLICT(namespace) DO UPDATE SET company=excluded.company", (self.namespace, company))
+
+    def unfinished_scopes(self) -> list[tuple[str, str]]:
+        """Every (namespace, company) in this file with unfinished work, across all Projects."""
+        return [(row[0], row[1]) for row in self.db.execute(
+            "SELECT DISTINCT t.namespace, s.company FROM native_tasks t JOIN native_scope s ON s.namespace=t.namespace WHERE t.phase!='finished'")]
+
     def close(self) -> None:
         self.db.close()
 
@@ -154,10 +171,19 @@ class NativeCodingJournal:
         return cursor.rowcount == 1
 
 
+def _provably_not_started(driver: Any, task_id: str) -> bool:
+    """Only a driver that can prove it never launched this task answers True; any doubt is False."""
+    check = getattr(driver, "provably_not_started", None)
+    try:
+        return callable(check) and check(task_id) is True
+    except Exception:  # noqa: BLE001 - doubt is a hold
+        return False
+
+
 class NativeCodingWorker:
     """One bounded observation/execution step; scheduling belongs to the local runtime."""
     def __init__(self, channel: NativeCodingClient, connection: RuntimeConnection,
-                 adapter: NativeRuntimeAdapter, journal: NativeCodingJournal):
+                 adapter: NativeRuntimeAdapter, journal: NativeCodingJournal, project_keys: Any = None):
         if adapter.harness != connection.harness or channel.project_id != connection.project_id:
             raise ValueError("Runtime adapter does not match the connected Project harness")
         if connection.connection_secret is None:
@@ -165,19 +191,65 @@ class NativeCodingWorker:
         if journal.namespace != f"{connection.project_id}:{connection.id}":
             raise ValueError("Journal belongs to a different Project connection")
         self.channel, self.connection, self.adapter, self.journal = channel, connection, adapter, journal
+        # This device's runner key for the Project (held/save), or None for a runner that keeps none.
+        self.project_keys = project_keys
+        # The Lightbulb's protocol revision, from its inbox. Revision 2 features are used only when it has them.
+        self.server_revision = 1
 
     def _custody(self, task: str, record: dict[str, Any], operation: str):
+        if operation == "claim" and self.project_keys is not None:
+            state = self.channel.custody(self.connection.id, self.connection.connection_secret, task,
+                                         SecretStr(record["claim_token"]), operation, project_key=self.project_keys.held() or "none")
+            self._keep_project_key(state)
+            return state
         return self.channel.custody(self.connection.id, self.connection.connection_secret, task,
                                     SecretStr(record["claim_token"]), operation)
 
+    def _keep_project_key(self, state: Any) -> None:
+        """The runner key Lightbulb released in this claim, taken out of the packet and kept OS-protected on this device.
+
+        It never reaches the journal or the driver's run state; the driver asks for it by Project when it starts the agent.
+        """
+        packet = getattr(state, "packet", None)
+        if not isinstance(packet, dict):
+            return
+        released = packet.pop("runner_project_key", None)
+        if not isinstance(released, dict):
+            return
+        key = released.get("key")
+        if (isinstance(key, str) and key.startswith("lbpk_dev_") and 20 <= len(key) <= 200
+                and str(released.get("project_id") or "") == str(self.connection.project_id)):
+            self.project_keys.save(key)
+
+    def _upload_evidence(self, task: str, record: dict[str, Any], snapshot: RuntimeSnapshot) -> None:
+        """Before the report that mentions them, so the result in Project chat can link them. Never blocks the report."""
+        if self.server_revision < 3 or not snapshot.evidence:
+            return
+        sent = list(record.get("evidence_sent") or [])
+        for item in snapshot.evidence[:4]:
+            try:
+                digest = hashlib.sha256(f"{item['kind']}\0{item['content']}".encode("utf-8")).hexdigest()
+                if digest in sent:
+                    continue
+                self.channel.evidence(self.connection.id, self.connection.connection_secret, task, SecretStr(record["claim_token"]),
+                                      item["kind"], item["name"], item["content"], bool(item.get("truncated")))
+                sent.append(digest)
+            except Exception:  # noqa: BLE001 - evidence is a convenience; the report must still go out
+                continue
+        record["evidence_sent"] = sent[-20:]
+        self.journal.save(task, record)
+
     def _emit(self, state: NativeCodingTask, record: dict[str, Any], kind: str, snapshot: RuntimeSnapshot) -> NativeCodingTask:
         task = str(state.id)
+        if record["pending"] is None and kind in {"question", "completed", "failed"}:
+            self._upload_evidence(task, record, snapshot)
         if record["pending"] is None:
             report = NativeCodingReport(event_id=uuid4(), expected_revision=state.revision,
                 claim_token=SecretStr(record["claim_token"]), kind=kind,
                 summary=snapshot.summary or kind, runtime_session_ref=snapshot.session_ref or None,
                 changed_files=snapshot.changed_files, test_results=snapshot.test_results,
-                pull_request_url=snapshot.pull_request_url, commit_sha=snapshot.commit_sha)
+                pull_request_url=snapshot.pull_request_url, commit_sha=snapshot.commit_sha,
+                question_kind=(snapshot.question_kind or None) if kind == "question" and self.server_revision >= 2 else None)
             record["pending"] = report.wire()
             self.journal.save(task, record)
         # Retry the exact same event after uncertainty. Never manufacture a new result ID.
@@ -228,7 +300,8 @@ class NativeCodingWorker:
         if state.reconciliation_required:
             self.adapter.driver.pause(task_id)
             snapshot = self.adapter.driver.inspect(task_id)
-            if snapshot.status == "unknown" and record["phase"] != "new":
+            if (snapshot.status == "unknown" and record["phase"] != "new" and not state.cancel_requested
+                    and not (record["phase"] == "start_intent" and _provably_not_started(self.adapter.driver, task_id))):
                 return state  # A lost start acknowledgement must never trigger a fresh process.
             state = self._custody(task_id, record, "reconcile")
         if state.status in {"result_review", "failed", "cancelled"}:
@@ -247,10 +320,15 @@ class NativeCodingWorker:
         if record["pending"] is not None:
             state = self._emit(state, record, record["pending"]["kind"], RuntimeSnapshot("unknown"))
         if state.status == "waiting_for_user":
-            decision = self._custody(task_id, record, "decision")["decision"]
+            reply = self._custody(task_id, record, "decision")
+            decision = reply["decision"]
             if decision == "pending":
                 return state
-            snapshot = self.adapter.driver.answer_once(task_id, record.get("question_ref", ""), decision == "approved")
+            answer = reply.get("answer") if decision == "approved" else None
+            if answer:
+                snapshot = self.adapter.driver.answer_once(task_id, record.get("question_ref", ""), True, answer=answer)
+            else:
+                snapshot = self.adapter.driver.answer_once(task_id, record.get("question_ref", ""), decision == "approved")
             if decision == "rejected":
                 snapshot = self.adapter.driver.cancel(task_id)
                 if snapshot.status in {"cancelled", "failed"}:
@@ -268,6 +346,11 @@ class NativeCodingWorker:
                 raise ValueError("Approved execution packet missing")
             if self.journal.begin_start(task_id, record):
                 snapshot = self.adapter.driver.start_once(task_id, state.packet, state.lease_expires_at)
+        elif (record["phase"] == "start_intent" and state.status == "claimed" and snapshot.status == "unknown" and state.packet
+              and _provably_not_started(self.adapter.driver, task_id)):
+            # The start was recorded here, but the runner stopped before the driver bound the run, and the driver can
+            # prove nothing was launched. Without that proof an unknown start is a hold, never a second start.
+            snapshot = self.adapter.driver.start_once(task_id, state.packet, state.lease_expires_at)
         elif snapshot.status == "unknown":
             return state  # Inspection uncertainty is a hold, never a restart instruction.
         self.adapter.driver.renew_lease(task_id, state.lease_expires_at)

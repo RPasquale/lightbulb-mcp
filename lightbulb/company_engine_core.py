@@ -819,6 +819,42 @@ class LifecycleSpec:
         receipt = self.TransitionReceipt(transition_ref=parsed_command.transition_ref, idempotency_key=parsed_command.idempotency_key, request_digest=parsed_command.request_digest, event=parsed_command.event, status="candidate_materialized", from_version=from_version, to_version=new_state.version, from_status=from_status, to_status=next_status, from_state_digest=from_digest, to_state_digest=new_state.state_digest, recovery=Recovery(disposition="not_required"))
         return self.TransitionResult(candidate_validated=True, state=new_state, receipt=receipt)
 
+    @_replay_session
+    def advance_many(self, plan: Mapping[str, Any] | Any, state: Mapping[str, Any] | Any, drafts: Sequence[Mapping[str, Any]]) -> Any:
+        """Apply several commands in order as one replay and return the state they reach.
+
+        A draft is a command without its fences (``expected_version``, ``expected_state_digest``,
+        ``request_digest``): each one's fences are the state the draft before it produced, so they are
+        filled here.  Every draft passes the checks ``advance`` makes, in the same order.  The first
+        refusal raises ``Rejected`` and nothing is returned in part.  The state reached is validated
+        against the plan exactly as any bound state is, so a long recorded history costs one replay
+        instead of one per transition.
+        """
+
+        parsed_plan, parsed_state = self.bind(plan, state)
+        history = list(parsed_state.transition_history)
+        status, ledger, digest = parsed_state.status, parsed_state.ledger, parsed_state.state_digest
+        refs = {item.command.transition_ref for item in history}
+        keys = {item.command.idempotency_key for item in history}
+        for draft in drafts:
+            raw = dict(detached(draft))
+            if any(name in raw for name in ("expected_version", "expected_state_digest", "request_digest")):
+                raise ValueError("a draft carries no fences; advance_many derives them from the state before it")
+            if len(history) >= self.max_transitions:
+                raise Rejected("TRANSITION_BOUND_REACHED", f"the {self.entity} reached its bounded transition count", "manual_reconciliation")
+            command = self.Command.model_validate(self.seal_command({**raw, "expected_version": len(history), "expected_state_digest": digest}))
+            if command.transition_ref in refs or command.idempotency_key in keys:
+                raise Rejected("IDEMPOTENCY_CONFLICT", "a different transition already used this reference or idempotency key", "manual_reconciliation")
+            if parsed(command.occurred_at) < parsed(history[-1].command.occurred_at):
+                raise Rejected("NON_CHRONOLOGICAL_TRANSITION", "transition precedes the last retained transition", "correct_input")
+            status, ledger = self.step(parsed_plan, status, ledger, command)
+            version = len(history) + 1
+            history.append(self.Transition(to_version=version, prior_state_digest=digest, to_status=status, transition_digest=self.transition_digest(version, digest, status, command), command=command))
+            digest = self.state_digest(parsed_state.plan_digest, parsed_state.scope, history)
+            refs.add(command.transition_ref)
+            keys.add(command.idempotency_key)
+        return self.State.model_validate({"plan_digest": parsed_state.plan_digest, "scope": parsed_state.scope.to_dict(), "status": status, "version": len(history), "transition_history": [item.to_dict() for item in history], "ledger": ledger.to_dict(), "state_digest": digest}, context={self.plan_context_key: parsed_plan})
+
 
 __all__ = [
     "GENESIS_DIGEST",

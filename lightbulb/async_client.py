@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from lightbulb.native_coding import AsyncNativeCodingClient
+from lightbulb.native_coding import AsyncNativeCodingAccountClient, AsyncNativeCodingClient
 from lightbulb._version import __version__
 from lightbulb.agent_ops import (
     AgentOpsProtocolError,
@@ -897,9 +897,13 @@ class AsyncLightbulbClient:
             raise ValueError("Project coding harness response must be a JSON object")
         return result
 
-    def native_coding(self, project_id: str) -> AsyncNativeCodingClient:
+    def native_coding(self, project_id: str, *, company_id: str | None = None) -> AsyncNativeCodingClient:
         """Connect a user-owned Codex, Claude Code or Cursor runtime to Project tasks."""
-        return AsyncNativeCodingClient(self, project_id)
+        return AsyncNativeCodingClient(self, project_id, company_id=company_id)
+
+    def native_coding_account(self) -> AsyncNativeCodingAccountClient:
+        """Coding agents on the user's own devices, usable by every Project they can edit."""
+        return AsyncNativeCodingAccountClient(self)
 
     async def request_project_native_coding_handoff(
         self, project_id: str, harness: str, *, expected_digest: str | None = None,

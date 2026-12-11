@@ -94,6 +94,7 @@ from lightbulb.agent_ops import (  # noqa: E402
     build_training_pair_confirmation,
     training_pair_confirmation_matches,
 )
+from lightbulb.company_launch import normalize_company_answers, normalize_project_kind  # noqa: E402
 from lightbulb.project_creation import (  # noqa: E402
     PROJECT_CODING_HARNESS_IDS,
     ProjectCreationPreflightReceipt,
@@ -118,6 +119,7 @@ from lightbulb.primitive_capability_manifest import (
     primitive_manifest_catalog,
 )
 from lightbulb.durable_runtime import PreviewResumeRefused, WorkflowEventEnvelope
+from lightbulb import assistant_connect as _assistant_connect
 from lightbulb.token_cache import (
     load_cached_token,
     save_cached_token,
@@ -643,9 +645,10 @@ def _get_auth() -> AuthStrategy:
     1. In-memory cache (already authenticated this session)
     2. Direct JWT from env var (advanced / testing)
     3. Localhost service API key (integration / CI fallback)
-    4. Disk-cached token from prior device flow
-    5. Device authorization flow (opens browser, user approves)
-    6. Legacy email/password fallback (deprecated)
+    4. One-click assistant grant saved by Connect in Lightbulb (refreshes itself)
+    5. Disk-cached token from prior device flow
+    6. Device authorization flow (only on an interactive terminal, never under MCP stdio)
+    7. Legacy email/password fallback (deprecated)
     """
     global _cached_auth
     if _cached_auth is not None:
@@ -672,14 +675,21 @@ def _get_auth() -> AuthStrategy:
         )
         return _cached_auth
 
-    # Option 3: Disk-cached token from prior device flow
+    # Option 3: One-click assistant grant (Connect in Lightbulb, or `lightbulb connect-assistant`).
+    # Refreshes itself; never prompts on stdio.
+    grant_auth = _assistant_grant_auth()
+    if grant_auth is not None:
+        _cached_auth = grant_auth
+        return _cached_auth
+
+    # Option 4: Disk-cached token from prior device flow
     cached = load_cached_token(LIGHTBULB_URL)
     if cached:
         logger.info("Using cached token for tenant %s", cached.tenant_id)
         _cached_auth = cached
         return _cached_auth
 
-    # Option 4: Device authorization flow (interactive)
+    # Option 5: Device authorization flow (interactive terminal only; MCP stdio has none)
     if sys.stderr.isatty():
         try:
             auth, expires_in = device_login(LIGHTBULB_URL, client_id="claude-code-mcp")
@@ -689,7 +699,7 @@ def _get_auth() -> AuthStrategy:
         except Exception as exc:
             logger.warning("Device flow failed: %s", exc)
 
-    # Option 5: Legacy email/password fallback
+    # Option 6: Legacy email/password fallback
     if LIGHTBULB_EMAIL and LIGHTBULB_PASSWORD:
         logger.warning(
             "Using email/password auth (deprecated — use device flow instead)"
@@ -698,8 +708,9 @@ def _get_auth() -> AuthStrategy:
         return _cached_auth
 
     raise RuntimeError(
-        "Authentication required. Either:\n"
-        "  1. Run interactively (device flow will open your browser), or\n"
+        _assistant_connect.connect_hint(_assistant_client_hint()) + "\n"
+        "Other ways to authenticate:\n"
+        "  1. Run `lightbulb connect-assistant <claude-code|codex> --device` where no browser is available, or\n"
         "  2. Set LIGHTBULB_JWT + LIGHTBULB_TENANT_ID env vars, or\n"
         "  3. For localhost integration, set LIGHTBULB_API_KEY + LIGHTBULB_TENANT_ID + LIGHTBULB_USER_ID, or\n"
         "  4. Set LIGHTBULB_EMAIL + LIGHTBULB_PASSWORD env vars (deprecated)\n"
@@ -707,12 +718,58 @@ def _get_auth() -> AuthStrategy:
     )
 
 
+def _assistant_client_hint() -> str | None:
+    value = str(os.environ.get(_assistant_connect.CLIENT_ENV) or "").strip().lower()
+    return value if value in _assistant_connect.CLIENTS else None
+
+
+_grant_client: str | None = None
+
+
+def _assistant_grant_auth() -> AuthStrategy | None:
+    """The saved one-click grant for this assistant (or any connected one), refreshed when due.
+
+    A grant Lightbulb refuses (disconnected, replayed, expired, account changed) is cleared and reported as a
+    clear tool error telling the person to click Connect again, instead of prompting on stdio.
+    """
+    global _grant_client
+    hint = _assistant_client_hint()
+    candidates = [hint] if hint else list(_assistant_connect.CLIENTS)
+    for client in candidates:
+        try:
+            auth = _assistant_connect.auth_from_grant(LIGHTBULB_URL, client)
+        except _assistant_connect.GrantRefusedError as exc:
+            _grant_client = None
+            raise RuntimeError(str(exc)) from exc
+        except _assistant_connect.AssistantConnectError as exc:
+            raise RuntimeError(f"{exc} {_assistant_connect.connect_hint(client)}") from exc
+        if auth is not None:
+            _grant_client = client
+            return auth
+    _grant_client = None
+    return None
+
+
 def _refresh_auth() -> None:
-    """Clear cached auth and force re-authentication on next call."""
+    """Clear cached auth and force re-authentication on next call.
+
+    A one-click grant is refreshed (rotated) instead of being thrown away; a device-flow token is cleared.
+    """
     global _cached_auth, _cached_client, _user_info
+    stale = _cached_auth
     _cached_auth = None
     _cached_client = None
     _user_info = None
+    if _grant_client is not None:
+        token = None
+        if stale is not None:
+            token = stale.apply({}).get("Authorization", "").removeprefix("Bearer ") or None
+        try:
+            _assistant_connect.refresh_grant(LIGHTBULB_URL, _grant_client, stale_access_token=token)
+            logger.info("Assistant connection refreshed — next tool call uses the new token")
+        except _assistant_connect.AssistantConnectError as exc:
+            logger.warning("Assistant connection refresh failed: %s", exc)
+        return
     clear_cached_token(LIGHTBULB_URL)
     logger.info("Auth cleared — next tool call will re-authenticate")
 
@@ -7554,6 +7611,8 @@ def start_consulting_project_workflow(
     project_context: str = "{}",
     project_id: str = "",
     source: str = "mcp",
+    kind: str = "",
+    company: str = "{}",
 ) -> str:
     """Start or continue the Lightbulb consulting project workflow through Backbone.
 
@@ -7570,9 +7629,25 @@ def start_consulting_project_workflow(
             requirements, constraints, uploaded-doc references, or host context.
         project_id: Optional existing Lightbulb project identifier to continue.
         source: Host/source string such as codex, claude_code, chatgpt, cursor, or mcp.
+        kind: Optional: what is being started, company, product or other. For
+            "start a company that sells X" use company: Lightbulb plans the launch
+            (offer, store or site, payments, books, customers, marketing, operations,
+            and a legal and registration checklist). Setting up accounts waits for
+            the person's approval, and legal items are guidance only.
+        company: Optional JSON object of company answers for kind=company: sells,
+            country, sales_channel (online_store, services or both) and
+            existing_accounts (connector names such as shopify, stripe, xero).
     """
     try:
         parsed_context = _parse_json_argument(project_context, "project_context", {})
+    except ValueError as exc:
+        return f"Error: {exc}"
+    try:
+        project_kind = normalize_project_kind(kind)
+        parsed_company = _parse_json_argument(company, "company", {})
+        if not isinstance(parsed_company, dict):
+            return "Error: company must be a JSON object"
+        company_answers = normalize_company_answers(project_kind, parsed_company)
     except ValueError as exc:
         return f"Error: {exc}"
     if not isinstance(parsed_context, dict):
@@ -7669,6 +7744,16 @@ def start_consulting_project_workflow(
     }
     if cleaned_project_id:
         inputs["project_id"] = cleaned_project_id
+    if project_kind:
+        inputs["project_kind"] = project_kind
+    if company_answers:
+        inputs["company"] = company_answers
+    company_line = (
+        "This project starts a company: plan the company launch workstreams, and keep every account change "
+        "behind the person's approval. "
+        if project_kind == "company"
+        else ""
+    )
 
     wrapped_objective = (
         "Start or continue the consulting_project_workflow for this Lightbulb project. "
@@ -7678,6 +7763,7 @@ def start_consulting_project_workflow(
         "draft PR shipping also needs QA/acceptance and change-management plans. "
         f"{CONSULTING_APPROVAL_GUARDRAIL} "
         f"The user's selected coding harness is {selected_harness}; preserve it as the execution lane. "
+        f"{company_line}"
         f"User objective: {cleaned_objective}"
     )
 
@@ -8567,6 +8653,68 @@ def get_project_connector_route_descriptor(
         },
         operation=operation,
         max_chars=4_000,
+        compact=True,
+    )
+
+
+# Keys that never leave through the contract tool, whatever the server sends.
+_GATEWAY_CONTRACT_SECRET_KEYS = frozenset({"key", "token", "secret", "password", "access_token", "refresh_token",
+                                           "client_secret", "api_key", "authorization"})
+
+
+def _scrub_gateway_contract(value: Any, depth: int = 0) -> Any:
+    if depth > 12:
+        return None
+    if isinstance(value, dict):
+        return {
+            str(k): _scrub_gateway_contract(v, depth + 1)
+            for k, v in value.items()
+            if str(k).lower() not in _GATEWAY_CONTRACT_SECRET_KEYS
+        }
+    if isinstance(value, list):
+        return [_scrub_gateway_contract(item, depth + 1) for item in value[:200]]
+    return value
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def get_project_gateway_contract(project_id: str) -> str:
+    """Get one project's connector gateway contract, to write the project's client code.
+
+    Returns each connector the project uses: its ready-made operations with input
+    schemas, its full-API passthrough descriptor (hosts, scope model, the calls
+    that always wait for a person), the account alias, and the environment
+    variable names the code reads (LIGHTBULB_GATEWAY_URL, LIGHTBULB_PROJECT_KEY).
+    It never returns a key, token or secret. Read-only.
+
+    Args:
+        project_id: Authenticated Project UUID.
+    """
+    operation = "get_project_gateway_contract"
+    requested_project = str(project_id or "").strip().lower()
+    if _PUBLIC_UUID_PATTERN.fullmatch(requested_project) is None:
+        return _workflow_mcp_rejection(
+            operation,
+            "invalid_project_id",
+            next_action="Use the exact authenticated Project UUID.",
+        )
+    raw = _call_with_retry(lambda: _get_client().get_project_gateway_contract(requested_project))
+    if not isinstance(raw, dict) or raw.get("credentials_included") is not False:
+        return _workflow_mcp_rejection(
+            operation,
+            "invalid_gateway_contract",
+            next_action="Retry; never put a project key in code.",
+        )
+    return _bounded_json_result(
+        _scrub_gateway_contract(raw),
+        operation=operation,
+        max_chars=60_000,
         compact=True,
     )
 
@@ -13350,6 +13498,13 @@ _PROGRESSIVE_PROFILE_TOOLS = _DISCOVERY_PROFILE_TOOLS | {
     "list_sdk_runtime_outcomes",
     "run_connector_conformance",
     "compose_business_workflow",
+    # The project loop from the person's own coding tool on this computer: attach to a project and read its approved
+    # coding task, then report progress or a result to it. Neither decides an approval; approve_task stays out.
+    "list_projects_for_harness",
+    "open_project_in_harness",
+    "report_project_coding_result",
+    # The project's connector gateway contract, read-only and never a key, so the coding tool writes client code.
+    "get_project_gateway_contract",
 }
 _DISCOVERY_PROFILE_INSTRUCTIONS = (
     "LIGHTBULB DISCOVERY\n"
@@ -13699,6 +13854,12 @@ for _assessment_profile in (_BACKBONE_PROFILE_TOOLS, _COMPANY_OPERATOR_PROFILE_T
                             _PROGRESSIVE_PROFILE_TOOLS):
     _assessment_profile.update(ASSESSMENT_WORKSPACE_MCP_TOOLS)
 _DISCOVERY_PROFILE_TOOLS.update({"read_assessment_workspace", "recover_assessment_workspace"})
+
+from lightbulb.mcp_local_files import LOCAL_FILES_MCP_TOOLS, register_local_files_tools  # noqa: E402
+register_local_files_tools(mcp, get_client=_get_client)
+# Folders the person shares from this computer: reads, and a change that only waits for their approval in the app.
+for _local_files_profile in (_BACKBONE_PROFILE_TOOLS, _COMPANY_OPERATOR_PROFILE_TOOLS, _PROGRESSIVE_PROFILE_TOOLS):
+    _local_files_profile.update(LOCAL_FILES_MCP_TOOLS)
 
 if _is_progressive_profile():
     _install_adaptive_surface(

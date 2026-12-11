@@ -243,6 +243,38 @@ def _cmd_search_documents(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gateway(args: argparse.Namespace) -> int:
+    from . import gateway, gateway_codegen
+
+    if args.contract:
+        document = json.loads(Path(args.contract).read_text(encoding="utf-8"))
+        contract = gateway_codegen.contract_from(document) if isinstance(document, dict) else {}
+        if not contract:
+            raise RuntimeError(f"{args.contract} holds no project gateway contract")
+    else:
+        # The key comes only from LIGHTBULB_PROJECT_KEY, never from the command line.
+        url = args.url or (gateway.HOSTED_GATEWAY_URL if args.hosted and not os.environ.get("LIGHTBULB_GATEWAY_URL") else None)
+        try:
+            contract = gateway.ProjectGateway(url=url, mode="live").contract()
+        except gateway.GatewayError as error:
+            raise RuntimeError(str(error)) from None
+        except ValueError as error:
+            raise RuntimeError(str(error)) from None
+    if args.subcommand == "contract":
+        print(json.dumps(contract, indent=2, sort_keys=True))
+        return 0
+    default_url = gateway.HOSTED_GATEWAY_URL if args.hosted else None
+    text = (gateway_codegen.generate_python(contract, embed_runtime=not args.sdk_runtime, default_url=default_url) if args.lang == "py"
+            else gateway_codegen.generate_typescript(contract, default_url=default_url))
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"Wrote {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def _cmd_approvals_list(_: argparse.Namespace) -> int:
     _print_json(_client_from_env().list_pending_approvals())
     return 0
@@ -605,6 +637,66 @@ def _cmd_mcp_run(_: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_connect_assistant(args: argparse.Namespace) -> int:
+    """Connect Claude Code and/or Codex to Lightbulb with one click in the browser (no codes to type).
+
+    Opens Lightbulb's Connect page, receives a single-use PKCE-bound code on 127.0.0.1, keeps the rotating
+    grant in the OS credential store and writes the MCP entries (engine URL, profile, CA file; never a secret).
+    ``--device`` keeps the code-based device flow for machines without a browser. ``--json`` prints one JSON
+    event per line (``authorize``, ``connected``, ``error``) for the desktop app.
+    """
+    from lightbulb import assistant_connect
+
+    base_url = (args.url or os.getenv("LIGHTBULB_URL") or "https://agents.lightbulbpartners.com").rstrip("/")
+    clients = assistant_connect.expand_clients(args.client)
+
+    def emit(event: dict[str, Any]) -> None:
+        if args.json:
+            print(json.dumps(event), flush=True)
+
+    try:
+        ca_path = assistant_connect.resolve_engine_ca(base_url, args.ca_file, args.install_root)
+        verify = assistant_connect.tls_verify(ca_path)
+        if args.device:
+            if ca_path is not None:
+                os.environ["SSL_CERT_FILE"] = str(ca_path)
+            for client in clients:
+                auth, expires_in = _cli.device_login(base_url, client_id=client, open_browser=not args.no_browser)
+                _cli.save_cached_token(base_url, auth, expires_in=expires_in)
+        else:
+            # One hand-off for one assistant or for both ("all"): one Connect click, one confirmation.
+            def opener(url: str) -> None:
+                words, port = assistant_connect.confirmation_for_url(url)
+                if args.json:
+                    emit({"event": "authorize", "client": args.client, "url": url, "words": words, "port": port})
+                else:
+                    print(f"Open this address to connect: {url}", file=sys.stderr)
+                    print(f"Lightbulb will show \u201c{words}\u201d (port {port}). Click Connect only if it matches.",
+                          file=sys.stderr)
+            assistant_connect.loopback_connect(base_url, args.client, verify=verify,
+                                               open_url=opener if args.no_browser else None, timeout=args.timeout)
+        for client in clients:
+            written: list[str] = []
+            if not args.no_config:
+                written = [str(p) for p in assistant_connect.configure_assistant(
+                    client, base_url, ca_path=ca_path, mcp_profile=args.mcp_profile,
+                    project_dir=Path(args.project_dir) if args.project_dir else None)]
+            emit({"event": "connected", "client": client, "configs": written,
+                  "caFile": str(ca_path) if ca_path else None})
+            if not args.json:
+                print(f"✓ {assistant_connect.client_label(client)} is connected to Lightbulb.")
+                for path in written:
+                    print(f"  updated {path}")
+        if not args.json:
+            print("Restart Claude Code / Codex to pick up the connection.")
+        return 0
+    except (assistant_connect.AssistantConnectError, RuntimeError, OSError) as exc:
+        emit({"event": "error", "message": str(exc)})
+        if not args.json:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 # ── 0.6.2: connector hookup + tool surface introspection ──────────────
 
 
@@ -716,11 +808,157 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _coding_agent_auth_refresh(base_url: str) -> Any:
+    """For after Lightbulb refused a token: that cached one is dead, so sign in again or stop."""
+
+    def refresh() -> AuthStrategy:
+        _cli.clear_cached_token(base_url)
+        return _resolve_auth(base_url)
+
+    return refresh
+
+
+def _cmd_coding_agent(args: argparse.Namespace) -> int:
+    """Run the local runner for the user's own Codex or Claude Code."""
+    from lightbulb.native_coding_cli import run
+
+    if args.url:
+        os.environ["LIGHTBULB_URL"] = args.url.rstrip("/")
+    base_url = os.getenv("LIGHTBULB_URL", "https://agents.lightbulbpartners.com").rstrip("/")
+    from lightbulb.coding_relay import is_hosted_relay
+
+    if getattr(args, "supervised", False):
+        return _supervised_coding_agent(args, base_url)
+    if is_hosted_relay(base_url):
+        # Lightbulb runs on another computer: reach it through the hosted relay's coding channel, signed in with a code.
+        return run(args, server_url=base_url, client_factory=_coding_relay_client_factory(base_url, getattr(args, "label", None)))
+    return run(
+        args,
+        server_url=base_url,
+        client_factory=lambda: _client_from_env(auth_refresh=_coding_agent_auth_refresh(base_url)),
+    )
+
+
+def _coding_relay_client_factory(base_url: str, label: str | None, channel: Any = None) -> Any:
+    def factory() -> Any:
+        import platform
+
+        from lightbulb.coding_relay import RelayCodingClient, RelayIdentity
+        from lightbulb.native_coding_runner import DeviceStore, default_home
+
+        store = DeviceStore(default_home(), base_url)
+        name = (label or f"Coding agents on {platform.node() or 'this device'}")[:120]
+        identity = RelayIdentity(store.root, base_url)
+        if channel is None:
+            client = RelayCodingClient(base_url, identity, label=name)
+        else:
+            client = RelayCodingClient(base_url, identity, label=name, interactive=False, confirm=channel.confirm,
+                                       sign_in=_supervised_relay_sign_in(base_url, identity, name, channel))
+        client.ensure_signed_in()
+        return client
+
+    return factory
+
+
+def _supervised_relay_sign_in(base_url: str, identity: Any, label: str, channel: Any) -> Any:
+    from lightbulb.coding_relay import device_sign_in
+    from lightbulb.native_coding_supervised import SignInRequired
+
+    def sign_in() -> Any:
+        if not channel.sign_in_allowed:
+            raise SignInRequired("Sign in from the Lightbulb app.")
+        return device_sign_in(base_url, identity.key(), label,
+                              on_code=lambda code: channel.emit("sign_in", mode="relay", **code))
+
+    return sign_in
+
+
+def _supervised_coding_agent(args: argparse.Namespace, base_url: str) -> int:
+    """The runner as the desktop app runs it: JSON lines on stdout, sign-in only from the app (see native_coding_supervised)."""
+    from lightbulb.coding_relay import RelayIdentity, is_hosted_relay
+    from lightbulb.native_coding_cli import run
+    from lightbulb.native_coding_runner import DeviceStore, default_home
+    from lightbulb.native_coding_supervised import (
+        EXIT_FAILED, EXIT_NOT_READY, EXIT_SIGN_IN, NotReady, SignInRequired, SupervisorChannel,
+    )
+
+    channel = SupervisorChannel()
+    # Only `connect` signs in, and only while the app is there to show the code. A background start never does.
+    channel.sign_in_allowed = args.coding_agent_command == "connect"
+    try:
+        if is_hosted_relay(base_url):
+            def signed_in() -> bool:
+                return RelayIdentity(DeviceStore(default_home(), base_url).root, base_url).approval() is not None
+
+            factory = _coding_relay_client_factory(base_url, getattr(args, "label", None), channel)
+        else:
+            if args.coding_agent_command in {"start", "connect", "disconnect"}:
+                _supervised_engine_ca(base_url, getattr(args, "install_root", None))
+
+            def signed_in() -> bool:
+                return _cli.load_cached_token(base_url) is not None
+
+            factory = _supervised_local_client_factory(base_url, channel)
+        return run(args, server_url=base_url, client_factory=factory, channel=channel, signed_in=signed_in)
+    except SignInRequired as error:
+        channel.state("needs_sign_in", message=str(error)[:300])
+        return EXIT_SIGN_IN
+    except NotReady as error:
+        channel.state("not_ready", message=str(error)[:1000])
+        return EXIT_NOT_READY
+    except KeyboardInterrupt:
+        channel.state("stopped")
+        return 0
+    except Exception as error:  # noqa: BLE001 - the app restarts a failed runner; the reason is kept short
+        message = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        channel.state("failed", message=message[:300])
+        return EXIT_FAILED
+
+
+def _supervised_engine_ca(base_url: str, install_root: str | None) -> None:
+    """This computer's Lightbulb uses its own certificate authority: find it before any call, as connect-assistant does."""
+    from lightbulb import assistant_connect
+    from lightbulb.native_coding_supervised import NotReady
+
+    try:
+        ca_path = assistant_connect.resolve_engine_ca(base_url, None, install_root)
+    except assistant_connect.AssistantConnectError as error:
+        raise NotReady(str(error)) from error
+    if ca_path is not None:
+        os.environ["SSL_CERT_FILE"] = str(ca_path)
+
+
+def _supervised_local_client_factory(base_url: str, channel: Any) -> Any:
+    def factory() -> Any:
+        from lightbulb.native_coding_supervised import SignInRequired
+        from lightbulb.validators import is_local_url
+
+        auth = _cli.load_cached_token(base_url)
+        if auth is None:
+            if not channel.sign_in_allowed:
+                raise SignInRequired("Sign in from the Lightbulb app.")
+            auth, expires_in = _cli.device_login(
+                base_url, client_id="lightbulb-cli", open_browser=False,
+                on_code=lambda code: channel.emit("sign_in", mode="local", **code),
+            )
+            _cli.save_cached_token(base_url, auth, expires_in=expires_in)
+
+        def refresh() -> None:
+            # Unattended: forget the refused sign-in and stop. The app asks the person to sign in again.
+            _cli.clear_cached_token(base_url)
+            return None
+
+        return _cli.LightbulbClient(base_url, auth=auth, enforce_https=not is_local_url(base_url), auth_refresh=refresh)
+
+    return factory
+
+
 def _cmd_context_hook(args: argparse.Namespace) -> int:
     """Run one fail-open host lifecycle event from JSON on stdin."""
     from lightbulb.context_hook import (
         HOOK_CONNECT_TIMEOUT_SECONDS,
         HOOK_READ_TIMEOUT_SECONDS,
+        detect_hook_host,
         run_hook_command,
     )
 
@@ -765,11 +1003,62 @@ def _cmd_context_hook(args: argparse.Namespace) -> int:
 
     return run_hook_command(
         client_factory=context_client,
-        host=args.host,
+        host=args.host or detect_hook_host(),
         token_budget=args.token_budget,
         company_ref=company_ref,
         project_ref=project_ref,
     )
+
+
+def _coding_tasks_at_once(value: str) -> str:
+    """``auto``, or a number from 1 to 32. Kept as text: the runner reads it."""
+    text = str(value).strip().lower()
+    if text == "auto":
+        return text
+    if not text.isdigit() or not 1 <= int(text) <= 32:
+        raise argparse.ArgumentTypeError("use auto, or a number from 1 to 32")
+    return str(int(text))
+
+
+def _add_coding_agent_arguments(parser: argparse.ArgumentParser) -> None:
+    # Declared here so the top-level help does not import the drivers.
+    sub = parser.add_subparsers(dest="coding_agent_command", required=True)
+    harnesses = ["claude_code", "codex"]
+    start = sub.add_parser("start", help="Connect if needed, then run approved Project work on this device")
+    connect = sub.add_parser("connect", help="Sign in and register this device's coding agents, then exit")
+    status = sub.add_parser("status", help="Show what is connected on this device")
+    disconnect = sub.add_parser("disconnect", help="Remove this device's connections from Lightbulb")
+    for command in (start, connect, status, disconnect):
+        command.add_argument("--url", help="Your Lightbulb address (default: LIGHTBULB_URL). Leave both unset to reach Lightbulb on another computer through Lightbulb's hosted relay")
+        command.add_argument(
+            "--supervised", action="store_true",
+            help="For the Lightbulb desktop app: JSON lines on stdout, confirmation on stdin, and no sign-in from `start`",
+        )
+    for command in (start, connect):
+        command.add_argument("--install-root", help="This computer's Lightbulb install folder, whose certificate verifies --url (supervised)")
+    status.add_argument("--json", action="store_true", help="Machine-readable, from this device only: no sign-in and no network")
+    for command in (start, connect):
+        command.add_argument("--harness", action="append", choices=harnesses, help="Only this coding agent (repeatable)")
+        command.add_argument("--label", help="The name Lightbulb shows for this connection")
+    start.add_argument(
+        "--repo",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO=PATH",
+        help="Clone this repository from a local copy instead of its remote (repeatable)",
+    )
+    start.add_argument("--poll-seconds", type=float, default=10.0, help=argparse.SUPPRESS)
+    default_tasks = os.environ.get("LIGHTBULB_CODING_AGENT_MAX_TASKS", "").strip() or "auto"
+    try:
+        default_tasks = _coding_tasks_at_once(default_tasks)
+    except argparse.ArgumentTypeError:
+        default_tasks = "auto"
+    start.add_argument(
+        "--max-active", type=_coding_tasks_at_once, default=default_tasks, metavar="auto|N",
+        help="Coding tasks at once on this device: auto (default; as many as free memory, CPU and disk allow, up to 20) "
+             "or a number from 1 to 32 (still only as many as fit)",
+    )
+    start.add_argument("--once", action="store_true", help="Do one pass and exit")
 
 
 def build_parser(*, company_subcommands: bool = True) -> argparse.ArgumentParser:
@@ -804,6 +1093,24 @@ def build_parser(*, company_subcommands: bool = True) -> argparse.ArgumentParser
 
     sub.add_parser("status", help="Show what's configured (default when no command given)").set_defaults(func=_cmd_status)
     sub.add_parser("mcp", help="Run the MCP server over stdio").set_defaults(func=_cmd_mcp_run)
+
+    p = sub.add_parser(
+        "connect-assistant",
+        help="Connect Claude Code and/or Codex to Lightbulb with one click (no codes to type)",
+    )
+    p.add_argument("client", choices=["claude-code", "codex", "all"])
+    p.add_argument("--url", help="Lightbulb address (default: $LIGHTBULB_URL)")
+    p.add_argument("--ca-file", help="Certificate authority for a local engine (default: found automatically)")
+    p.add_argument("--install-root", help="Lightbulb install folder; pins its tls/ca.pem (default: $LIGHTBULB_INSTALL_ROOT)")
+    p.add_argument("--device", action="store_true", help="Use the device code flow (machines without a browser)")
+    p.add_argument("--no-browser", action="store_true", help="Print the Connect address instead of opening it")
+    p.add_argument("--json", action="store_true", help="One JSON event per line (for the desktop app)")
+    p.add_argument("--no-config", action="store_true", help="Save the connection without writing MCP config")
+    p.add_argument("--project-dir", help="Also write this project's .mcp.json (Claude Code)")
+    p.add_argument("--mcp-profile", choices=["adaptive", "backbone", "discovery", "sovereign"],
+                   help="MCP tool profile (default: sovereign for a local engine)")
+    p.add_argument("--timeout", type=float, default=300.0, help=argparse.SUPPRESS)
+    p.set_defaults(func=_cmd_connect_assistant)
     sub.add_parser("version", help="Print the installed lightbulb-sdk package version").set_defaults(func=_cmd_version)
 
     from lightbulb.company_cli import add_company_parser
@@ -813,10 +1120,21 @@ def build_parser(*, company_subcommands: bool = True) -> argparse.ArgumentParser
     )
 
     p = sub.add_parser(
+        "coding-agent",
+        help="Connect your own Codex or Claude Code and run approved Project work on this device",
+    )
+    _add_coding_agent_arguments(p)
+    p.set_defaults(func=_cmd_coding_agent)
+
+    p = sub.add_parser(
         "context-hook",
         help="Process one Codex/Claude lifecycle hook event from JSON on stdin",
     )
-    p.add_argument("--host", default="codex", choices=["codex", "claude_code"])
+    p.add_argument(
+        "--host",
+        choices=["codex", "claude_code"],
+        help="The host running this hook (default: detected from its environment)",
+    )
     p.add_argument("--url", help="Lightbulb API URL used by this hook invocation")
     p.add_argument("--token-budget", type=int, default=2_000)
     p.add_argument(
@@ -855,6 +1173,24 @@ def build_parser(*, company_subcommands: bool = True) -> argparse.ArgumentParser
     p.add_argument("--folder")
     p.add_argument("--top-k", type=int, default=10)
     p.set_defaults(func=_cmd_search_documents)
+
+    gw = sub.add_parser("gateway", help="Your project's connector gateway: contract and typed clients")
+    gw_sub = gw.add_subparsers(dest="subcommand", required=True)
+    for name, helptext in (("contract", "Print the gateway contract for a project key"),
+                           ("codegen", "Write typed Python or TypeScript clients for the contract")):
+        command = gw_sub.add_parser(name, help=helptext)
+        command.add_argument("--url", help="Your Lightbulb address (default: LIGHTBULB_GATEWAY_URL)")
+        command.add_argument("--contract", help="Read the contract (or a work packet holding one) from this file instead")
+        command.add_argument("--hosted", action="store_true",
+                             help="Use Lightbulb's hosted service (" + "https://agents.lightbulbpartners.com" + ") for an app deployed "
+                                  "elsewhere: needs a live key allowed from deployed apps, and the Lightbulb computer to be on"
+                                  + (". Generated clients call it when LIGHTBULB_GATEWAY_URL is not set" if name == "codegen" else ""))
+        if name == "codegen":
+            command.add_argument("--lang", choices=["py", "ts"], required=True)
+            command.add_argument("--out", help="Write here instead of printing")
+            command.add_argument("--sdk-runtime", action="store_true",
+                                 help="Python: import lightbulb.gateway instead of embedding it")
+        command.set_defaults(func=_cmd_gateway)
 
     appr = sub.add_parser("approvals", help="HITL approval ops")
     appr_sub = appr.add_subparsers(dest="subcommand", required=True)

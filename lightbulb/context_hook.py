@@ -1030,6 +1030,23 @@ def process_hook(
         return {"continue": True}
 
 
+def detect_hook_host(env: Mapping[str, str] | None = None) -> str:
+    """Name the host running this hook when the hook command did not.
+
+    One tracked plugin serves both hosts, so its hooks cannot name one. Codex gives
+    plugin hooks ``PLUGIN_ROOT`` and ``PLUGIN_DATA``, and also sets
+    ``CLAUDE_PLUGIN_ROOT`` for compatibility, so that variable says nothing. Claude
+    Code gives every hook ``CLAUDE_PROJECT_DIR`` and ``CLAUDECODE``. Codex is checked
+    first because a Codex started from inside Claude Code inherits ``CLAUDECODE``.
+    """
+    active_env = os.environ if env is None else env
+    if active_env.get("PLUGIN_ROOT") or active_env.get("PLUGIN_DATA"):
+        return "codex"
+    if active_env.get("CLAUDE_PROJECT_DIR") or active_env.get("CLAUDECODE"):
+        return "claude_code"
+    return "codex"
+
+
 def run_hook_command(
     *,
     client_factory: Callable[[], Any],

@@ -19,7 +19,14 @@ into an on-hand timeline and seals:
 
 Velocity is measured only while the position held stock, so an empty
 shelf never argues for its own demand; a position that never held stock
-in the window is unmeasured.  Nothing here reads a provider or persists
+in the window is unmeasured.
+
+A business that sells on invoice is read the same way: the dated lines
+of each ``invoice_sale`` move the timeline on the day they were invoiced
+and count as units sold, and recorded past purchases add stock on the day
+the goods arrived.  When no margin report covers a SKU that was invoiced
+inside the window, the lost units are priced at the invoices' own
+realised price and at that price less the position's average unit cost.  Nothing here reads a provider or persists
 anything.
 """
 
@@ -194,29 +201,41 @@ class Stockouts(StrictModel):
 def _timeline(state: Any) -> list[tuple[str, str, Decimal]]:
     """(occurred_at, event, on_hand after the event) replayed from the receipts, oldest first."""
 
-    on_hand = Decimal("0")
-    points: list[tuple[str, str, Decimal]] = []
+    moves: list[tuple[str, str, Decimal | None, Decimal]] = []
     for item in state.transition_history:
         command = detached(item.command) if not isinstance(item, Mapping) else dict(item["command"])
         event = str(command.get("event"))
         receipt = dict(command.get("receipt") or {})
         at = str(command.get("occurred_at"))
         if event in ("count", "recount") and receipt.get("on_hand") is not None:
-            on_hand = Decimal(str(receipt["on_hand"]))
+            moves.append((at, event, Decimal(str(receipt["on_hand"])), Decimal("0")))
         elif event == "receive" and receipt.get("received_quantity") is not None:
-            on_hand += Decimal(str(receipt["received_quantity"]))
+            moves.append((at, event, None, Decimal(str(receipt["received_quantity"]))))
         elif event == "recognise_cogs" and receipt.get("units_sold") is not None:
-            on_hand = max(on_hand - Decimal(str(receipt["units_sold"])), Decimal("0"))
+            moves.append((at, event, None, -Decimal(str(receipt["units_sold"]))))
         elif event == "write_down" and receipt.get("write_down_units") is not None:
-            on_hand = max(on_hand - Decimal(str(receipt["write_down_units"])), Decimal("0"))
+            moves.append((at, event, None, -Decimal(str(receipt["write_down_units"]))))
         elif event == "restock" and receipt.get("restock_units") is not None:
-            on_hand += Decimal(str(receipt["restock_units"]))
+            moves.append((at, event, None, Decimal(str(receipt["restock_units"]))))
         elif event == "issue" and receipt.get("issue_units") is not None:
-            on_hand = max(on_hand - Decimal(str(receipt["issue_units"])), Decimal("0"))
-        else:
-            continue
+            moves.append((at, event, None, -Decimal(str(receipt["issue_units"]))))
+        elif event == "invoice_sale":
+            # an invoice line moves the shelf on the day it was invoiced, not on the day its window was recorded
+            moves.extend((str(line["invoiced_at"]), event, None, -Decimal(str(line["units"]))) for line in _invoice_lines(receipt))
+        elif event == "record_past_purchase" and receipt.get("received_quantity") is not None:
+            moves.append((str(receipt.get("received_at") or at), event, None, Decimal(str(receipt["received_quantity"]))))
+    # dated facts can be recorded after later ones (a week of invoices sealed after a mid-week delivery); the shelf moved in date order
+    moves.sort(key=lambda move: parsed(move[0]))
+    on_hand = Decimal("0")
+    points: list[tuple[str, str, Decimal]] = []
+    for at, event, level, delta in moves:
+        on_hand = level if level is not None else max(on_hand + delta, Decimal("0"))
         points.append((at, event, on_hand))
     return points
+
+
+def _invoice_lines(receipt: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [dict(line) for line in dict(receipt.get("invoiced_sales") or {}).get("lines") or ()]
 
 
 def build_stockouts(plan: StockoutPlan | Mapping[str, Any], *, inventory_states: Sequence[tuple[Any, Any]], margin_report: Mapping[str, Any] | Any | None = None, window_start: str, window_end: str, as_of: str) -> Stockouts:
@@ -247,6 +266,7 @@ def build_stockouts(plan: StockoutPlan | Mapping[str, Any], *, inventory_states:
         report_digest = report.report_digest
         digests.append(report_digest)
     rows: list[dict[str, Any]] = []
+    invoice_priced = False
     seconds_per_day = Decimal(86400)
     for plan_doc, state_doc in inventory_states:
         chain_plan, state = INVENTORY_LIFECYCLE.bind(plan_doc, state_doc)
@@ -296,9 +316,19 @@ def build_stockouts(plan: StockoutPlan | Mapping[str, Any], *, inventory_states:
                 else:
                     spells.append({"empty_from": seg_start, "empty_until": seg_end, "days": str(_qty(days)), "ended_by": ended})
         sold = Decimal("0")
+        invoiced_units = Decimal("0")
+        invoiced_revenue = Decimal("0")
         cogs_in_window = False
         for item in state.transition_history:
             command = detached(item.command) if not isinstance(item, Mapping) else dict(item["command"])
+            if str(command.get("event")) == "invoice_sale":
+                for line in _invoice_lines(dict(command.get("receipt") or {})):
+                    if parsed(start) <= parsed(str(line["invoiced_at"])) < parsed(end):
+                        cogs_in_window = True
+                        sold += Decimal(str(line["units"]))
+                        invoiced_units += Decimal(str(line["units"]))
+                        invoiced_revenue += Decimal(str(line["net_amount"]))
+                continue
             if str(command.get("event")) != "recognise_cogs":
                 continue
             stamp = str(command.get("occurred_at"))
@@ -311,6 +341,12 @@ def build_stockouts(plan: StockoutPlan | Mapping[str, Any], *, inventory_states:
         velocity = None if not measured else _qty(sold / stocked)
         lost_units = None if velocity is None else _qty(velocity * empty + oversold)
         price, contribution = per_unit.get(sku_ref, (None, None))
+        if sku_ref not in per_unit and invoiced_units > 0:
+            # no margin report covers this SKU: the invoices' own realised price, less what a unit costs the position
+            price = _money(invoiced_revenue / invoiced_units)
+            unit_cost = Decimal(str(state.ledger.avg_unit_cost)) if Decimal(str(state.ledger.avg_unit_cost)) > 0 else (Decimal(str(policy.standard_unit_cost)) if policy is not None else None)
+            contribution = None if unit_cost is None else price - unit_cost
+            invoice_priced = True
         lost_revenue = None if lost_units is None or price is None else _money(lost_units * price)
         lost_contribution = None if lost_units is None or contribution is None else _money(max(lost_units * contribution, Decimal("0")))
         earns_nothing = contribution is not None and contribution <= 0
@@ -327,8 +363,8 @@ def build_stockouts(plan: StockoutPlan | Mapping[str, Any], *, inventory_states:
     total_lost = _qty(sum((Decimal(row["lost_units"]) for row in rows if row["lost_units"] is not None), Decimal("0")))
     priced = [row for row in rows if row["lost_revenue"] is not None]
     costed = [row for row in rows if row["lost_contribution"] is not None]
-    total_revenue = None if margin_report is None else _money(sum((Decimal(row["lost_revenue"]) for row in priced), Decimal("0")))
-    total_contribution = None if margin_report is None else _money(sum((Decimal(row["lost_contribution"]) for row in costed), Decimal("0")))
+    total_revenue = None if margin_report is None and not invoice_priced else _money(sum((Decimal(row["lost_revenue"]) for row in priced), Decimal("0")))
+    total_contribution = None if margin_report is None and not invoice_priced else _money(sum((Decimal(row["lost_contribution"]) for row in costed), Decimal("0")))
     recommendations: list[str] = []
     for row in rows:
         if row["spells"] and row["reorder_point_needed"] is not None and Decimal(row["reorder_point_needed"]) > Decimal(row["reorder_point"]):
@@ -353,7 +389,8 @@ STOCKOUTS_MANIFEST: dict[str, Any] = {
     "required_connectors": ["lightbulb.sdk_engine_state"],
     "hard_rules": [
         "velocity is measured only while the position held stock, so an empty shelf never argues for its own demand",
-        "lost units are the velocity over the empty days plus the units the chain recorded as oversold; priced only at a sealed margin report's contribution per unit",
+        "lost units are the velocity over the empty days plus the units the chain recorded as oversold; priced at a sealed margin report's contribution per unit, or for a SKU sold on invoice and absent from the report at the invoices' realised price less the position's average unit cost",
+        "an invoiced line moves the shelf and counts as sold on the day it was invoiced",
         "nothing here reads a provider or persists anything",
     ],
 }

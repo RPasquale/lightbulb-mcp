@@ -52,6 +52,8 @@ _SAFE_EXACT_KEYS = frozenset(
         "LIGHTBULB_URL",
         "LIGHTBULB_MCP_PROFILE",
         "LIGHTBULB_MCP_NAMESPACES",
+        # Which assistant this server runs for, so it picks that assistant's saved connection. Not a secret.
+        "LIGHTBULB_ASSISTANT_CLIENT",
         _AUTH_ALLOWLIST_KEY,
         "LIGHTBULB_LOCAL_RUNTIME_SECURITY_PROFILE",
         "LIGHTBULB_LOCAL_RUNTIME_ROOT",
